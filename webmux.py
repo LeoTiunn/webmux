@@ -2,13 +2,14 @@
 """webmux — Browser-based tmux terminal client.
 Full xterm.js terminal emulator connected to tmux sessions via WebSocket."""
 
-__version__ = "1.17.0"
+__version__ = "1.20.2"
 
 import asyncio
 import fcntl
 import json
 import os
 import pty
+import re
 import secrets
 import signal
 import ssl
@@ -98,29 +99,161 @@ def git_branch_for(cwd, now):
     return branch
 
 
+# Cache: claude pid -> conversation id. A claude process holds the same
+# transcript for its whole life, so this only needs resolving once per pid.
+# Pruned each sweep to the set of still-living pids.
+_CONV_ID_CACHE = {}  # type: Dict[int, Optional[str]]
+_UUID_RE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
+
+
+def _snapshot_processes():
+    # type: () -> Dict[int, tuple]
+    """One `ps` call → {pid: (ppid, command)} for the whole process table.
+
+    Doing this once per sweep (instead of pgrep+ps per pane) is the difference
+    between a ~20s sweep and a sub-second one on a machine with dozens of panes.
+    """
+    procs = {}
+    try:
+        out = subprocess.check_output(["ps", "-axo", "pid=,ppid=,command="],
+                                      text=True, stderr=subprocess.DEVNULL, timeout=5)
+    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
+        return procs
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 2:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        procs[pid] = (ppid, parts[2] if len(parts) > 2 else "")
+    return procs
+
+
+def _looks_like_claude(cmd):
+    # type: (str) -> bool
+    """Heuristic to decide if a pane child is a claude process worth probing.
+    Claude renames itself to a bare version string like "2.1.204", runs via
+    node, or still shows "claude"/--resume/--continue on the cmdline. A plain
+    login shell (zsh/bash/-zsh) is NOT — skip it so we never lsof shells."""
+    c = cmd.strip()
+    if not c:
+        return False
+    if "claude" in c or "--resume" in c or "--continue" in c or "node" in c:
+        return True
+    # bare version string (e.g. "2.1.204") — Claude's renamed process
+    if re.match(r"^\d+\.\d+", c):
+        return True
+    return False
+
+
+def _resolve_conv_id(cpid, cmd):
+    # type: (int, str) -> Optional[str]
+    """The REAL conversation id a claude pid is on. Ground truth, every launch
+    style (`--resume`, `--continue`, fresh `-n`): Claude writes its live
+    conversation to ~/.claude/sessions/<pid>.json as `sessionId`, keyed by pid.
+    That's authoritative and covers the cases a `--resume <id>` cmdline scan
+    misses (continue/fresh). Falls back to the cmdline id if the file's absent.
+    Cached by pid (a claude process keeps the same conversation for its life)."""
+    if cpid in _CONV_ID_CACHE:
+        return _CONV_ID_CACHE[cpid]
+    conv = None
+    # Primary: Claude's own per-pid session record.
+    try:
+        rec = json.loads((SESSIONS_DIR / (str(cpid) + ".json")).read_text())
+        sid = rec.get("sessionId")
+        if sid and _UUID_RE.fullmatch(sid):
+            conv = sid
+    except (OSError, ValueError):
+        pass
+    # Fallback: `--resume <id>` on the command line.
+    if not conv:
+        m = re.search(r"--resume\s+(" + _UUID_RE.pattern + r")", cmd)
+        if m:
+            conv = m.group(1)
+    # Only cache a POSITIVE result. A miss (e.g. sessions/<pid>.json not written
+    # yet right after launch) must be re-tried next sweep, or the session is
+    # stuck showing its tmux name instead of the Claude conversation name.
+    if conv:
+        _CONV_ID_CACHE[cpid] = conv
+    return conv
+
+
+def _claude_descendant(pane_pid, procs):
+    # type: (Optional[int], Dict[int, tuple]) -> Optional[tuple]
+    """Find the claude (pid, cmd) under a pane, walking the process tree — the
+    claude process is often a GRANDCHILD (pane shell → login shell → claude),
+    not a direct child. Returns (pid, cmd) or None."""
+    if not pane_pid or not procs:
+        return None
+    # children index
+    kids = {}  # type: Dict[int, list]
+    for pid, (ppid, cmd) in procs.items():
+        kids.setdefault(ppid, []).append((pid, cmd))
+    stack = list(kids.get(pane_pid, []))
+    seen = set()
+    while stack:
+        pid, cmd = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        if _looks_like_claude(cmd):
+            return (pid, cmd)
+        stack.extend(kids.get(pid, []))
+    return None
+
+
+def _conv_id_for_pane(pane_pid, procs):
+    # type: (Optional[int], Dict[int, tuple]) -> Optional[str]
+    """Ground-truth conversation id for a pane, using a pre-built process map."""
+    hit = _claude_descendant(pane_pid, procs)
+    if not hit:
+        return None
+    return _resolve_conv_id(hit[0], hit[1])
+
+
 def get_tmux_sessions():
     # type: () -> List[Dict]
-    sessions = []
     import time as _time
     now = _time.monotonic()
+    procs = _snapshot_processes()  # one ps call for the whole sweep
+    rows = []
     try:
         out = subprocess.check_output(
             ["tmux", "list-sessions", "-F",
-             "#{session_name}:#{pane_current_path}:#{pane_current_command}:#{session_activity}"],
+             "#{session_name}:#{pane_current_path}:#{pane_current_command}:#{session_activity}:#{pane_pid}"],
             text=True, stderr=subprocess.DEVNULL, timeout=5
         )
         for line in out.strip().splitlines():
-            parts = line.split(":", 3)
+            parts = line.split(":", 4)
             if len(parts) < 2:
                 continue
-            name, cwd = parts[0], parts[1]
-            cmd = parts[2] if len(parts) > 2 else ""
-            activity = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-            status = "active" if "claude" in cmd.lower() or "node" in cmd.lower() else "idle"
-            sessions.append({"name": name, "cwd": cwd, "status": status, "command": cmd,
-                             "activity": activity, "branch": git_branch_for(cwd, now)})
+            rows.append((parts[0], parts[1],
+                         parts[2] if len(parts) > 2 else "",
+                         int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0,
+                         int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else None))
     except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
         pass
+    # Claude Code's own session registry (~/.claude/sessions/<pid>.json), keyed by
+    # sessionId. This is THE source of truth for a session's display name and its
+    # busy/idle status — webmux shows the CC conversation name, not the tmux name.
+    meta_by_sid = session_meta()
+    # Resolve each pane's claude descendant + its conversation id (from the
+    # process, cheap). Then look up the CC name/status by that conversation id.
+    sessions = []
+    for (name, cwd, cmd, activity, pane_pid) in rows:
+        hit = _claude_descendant(pane_pid, procs)
+        conv_id = _resolve_conv_id(hit[0], hit[1]) if hit else None
+        status = "active" if (hit or "claude" in cmd.lower() or "node" in cmd.lower()) else "idle"
+        m = meta_by_sid.get(conv_id, {}) if conv_id else {}
+        sessions.append({"name": name, "cwd": cwd, "status": status, "command": cmd,
+                         "activity": activity, "branch": git_branch_for(cwd, now),
+                         "conv_id": conv_id, "busy": (m.get("status") == "busy"),
+                         "claude_name": m.get("name", "")})
+    # Prune conv-id cache entries whose pid is gone (using the same snapshot).
+    for dead in [p for p in _CONV_ID_CACHE if p not in procs]:
+        del _CONV_ID_CACHE[dead]
     return sessions
 
 
@@ -139,8 +272,31 @@ def list_projects():
     return projects
 
 
+def clean_name(raw, fallback="session"):
+    # type: (str, str) -> str
+    """Sanitize a user/derived name into a safe tmux session name.
+
+    tmux treats '.' as a target separator (session.window.pane), so a name with
+    a dot makes send-keys / kill / rename fail — the session becomes an unusable
+    ghost. Also collapse whitespace and any other unsafe char to '-'. Result
+    contains only [A-Za-z0-9_-]. Used for BOTH the tmux name and the `claude -n`
+    name so the two stay consistent.
+    """
+    s = re.sub(r"[^A-Za-z0-9_-]+", "-", (raw or "").strip())
+    s = re.sub(r"-+", "-", s).strip("-_")
+    return s or fallback
+
+
+def _valid_conv_id(cid):
+    # type: (Optional[str]) -> bool
+    return bool(cid) and bool(_UUID_RE.fullmatch(cid or ""))
+
+
 def create_session(name, directory, resume_id=None, fresh=False, claude_name=None, branch=None):
     # type: (str, str, Optional[str], bool, Optional[str], Optional[str]) -> Dict
+    # Harden the tmux session name: a stray '.' (e.g. "v1.2" or a "next.js" dir)
+    # would make every later `tmux -t <name>` command fail. Never trust the caller.
+    name = clean_name(name)
     try:
         # Optional: switch to (or create) a git branch in the directory BEFORE
         # launching claude. NOTE: this directory is shared by all sessions of the
@@ -157,6 +313,10 @@ def create_session(name, directory, resume_id=None, fresh=False, claude_name=Non
                     if cr.returncode != 0:
                         return {"ok": False,
                                 "error": "git checkout failed: " + (cr.stderr or co.stderr or "unknown").strip()[:200]}
+        # resume_id is interpolated into a shell command sent via send-keys, so
+        # it MUST be a real conversation UUID — never trust arbitrary input.
+        if resume_id and not _valid_conv_id(resume_id):
+            return {"ok": False, "error": "invalid resume_id"}
         subprocess.run(["tmux", "new-session", "-d", "-s", name, "-c", directory],
                        check=True, capture_output=True, text=True, timeout=5)
         if resume_id:
@@ -164,9 +324,11 @@ def create_session(name, directory, resume_id=None, fresh=False, claude_name=Non
         elif fresh:
             # A genuinely NEW session — never --continue. Optionally name it via
             # `claude -n <name>` so the name shows in Claude's own /resume picker.
+            # Use the same sanitizer as the tmux name so the two stay consistent
+            # (spaces → '-', not silently deleted).
             cmd = "claude --dangerously-skip-permissions"
             if claude_name:
-                safe = "".join(ch for ch in claude_name if ch.isalnum() or ch in "-_")
+                safe = clean_name(claude_name, fallback="")
                 if safe:
                     cmd = "claude -n " + safe + " --dangerously-skip-permissions"
         else:
@@ -224,35 +386,6 @@ def kill_session(name):
         subprocess.run(["tmux", "kill-session", "-t", name],
                        check=True, capture_output=True, text=True, timeout=5)
         return {"ok": True}
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-        return {"ok": False, "error": str(e)}
-
-
-def rename_session(old, new):
-    # type: (str, str) -> Dict
-    try:
-        subprocess.run(["tmux", "rename-session", "-t", old, new],
-                       check=True, capture_output=True, text=True, timeout=5)
-        return {"ok": True, "name": new}
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-        return {"ok": False, "error": str(e)}
-
-
-def rename_claude_session(tmux_name, new_name):
-    # type: (str, str) -> Dict
-    """Rename the Claude Code session running in a live tmux session by sending
-    the `/rename <name>` slash command. Goes through Claude's official path, so
-    it updates ~/.claude/sessions/<pid>.json and the /resume picker. Exits
-    copy-mode first (same wedge guard as send_to_session)."""
-    try:
-        subprocess.run(["tmux", "send-keys", "-t", tmux_name, "-X", "cancel"],
-                       capture_output=True, text=True, timeout=5)
-        # Type the slash command literally, then submit with Enter.
-        subprocess.run(["tmux", "send-keys", "-l", "-t", tmux_name, "/rename " + new_name],
-                       check=True, capture_output=True, text=True, timeout=5)
-        subprocess.run(["tmux", "send-keys", "-t", tmux_name, "Enter"],
-                       check=True, capture_output=True, text=True, timeout=5)
-        return {"ok": True, "name": new_name}
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         return {"ok": False, "error": str(e)}
 
@@ -470,7 +603,7 @@ def session_meta():
     return meta
 
 
-def list_conversations(cwd, limit=15):
+def list_conversations(cwd, limit=50):
     # type: (str, int) -> List[Dict]
     proj = find_project_dir(cwd)
     if not proj:
@@ -614,6 +747,25 @@ async def api_create_session(request):
     branch = body.get("branch") or None
     if not name or not directory:
         return web.json_response({"ok": False, "error": "name and directory required"}, status=400)
+    # Duplicate-session guard. Opening a conversation that ALREADY has a live
+    # session would spawn a SECOND tmux session on the same transcript — two
+    # rows for one conversation (and two `claude` appending the same JSONL).
+    # Figure out which conversation this request would land on and, if a live
+    # session is already on it, just return that session for the client to
+    # attach instead of creating a duplicate.
+    #   - resume_id: the explicit target.
+    #   - not fresh (default CLAUDE_CMD uses `claude --continue`): lands on the
+    #     directory's most-recently-modified conversation.
+    #   - fresh: a genuinely new conversation → never a duplicate, skip.
+    target_conv = resume_id
+    if not target_conv and not fresh:
+        convs = list_conversations(directory, limit=1)  # newest first
+        if convs:
+            target_conv = convs[0]["id"]
+    if target_conv:
+        for s in get_tmux_sessions():
+            if s.get("conv_id") == target_conv:
+                return web.json_response({"ok": True, "name": s["name"], "existing": True})
     result = create_session(name, directory, resume_id=resume_id, fresh=fresh,
                             claude_name=claude_name, branch=branch)
     return web.json_response(result, status=200 if result.get("ok") else 500)
@@ -626,32 +778,6 @@ async def api_kill_session(request):
         return web.json_response({"ok": False, "error": "name required"}, status=400)
     result = kill_session(name)
     return web.json_response(result, status=200 if result["ok"] else 500)
-
-async def api_rename_session(request):
-    if not check_auth(request):
-        return web.json_response({"error": "unauthorized"}, status=401)
-    data = await request.json()
-    old = data.get("old", "")
-    new = data.get("new", "")
-    if not old or not new:
-        return web.json_response({"ok": False, "error": "old and new required"}, status=400)
-    result = rename_session(old, new)
-    return web.json_response(result, status=200 if result["ok"] else 500)
-
-async def api_rename_claude(request):
-    # Rename the Claude Code session in a live tmux session via `/rename`.
-    if not check_auth(request):
-        return web.json_response({"error": "unauthorized"}, status=401)
-    data = await request.json()
-    tmux_name = data.get("tmux", "")
-    new_name = (data.get("name", "") or "").strip()
-    if not tmux_name or not new_name:
-        return web.json_response({"ok": False, "error": "tmux and name required"}, status=400)
-    # Claude session names: no spaces in the resume key, keep it sane.
-    new_name = new_name.replace("\n", " ").strip()
-    result = await asyncio.get_event_loop().run_in_executor(
-        None, rename_claude_session, tmux_name, new_name)
-    return web.json_response(result, status=200 if result.get("ok") else 500)
 
 async def api_restart_all(request):
     if not check_auth(request):
@@ -754,6 +880,24 @@ async def api_groups(request):
             pass
     return web.json_response({"categories": [], "assign": {}})
 
+def _validate_pem(raw, kind):
+    """Sanity-check an uploaded cert/key BEFORE it replaces the live one — a
+    broken cert makes the HTTPS listener fail to bind on restart and locks out
+    remote access with no easy recovery. Returns (ok, error_message)."""
+    text = raw.decode("utf-8", "replace")
+    marker = "BEGIN CERTIFICATE" if kind == "cert" else "PRIVATE KEY"
+    if marker not in text:
+        return False, ("not a PEM certificate" if kind == "cert" else "not a PEM private key")
+    try:
+        args = ["openssl", "x509", "-noout"] if kind == "cert" else ["openssl", "pkey", "-noout"]
+        r = subprocess.run(args, input=raw, capture_output=True, timeout=5)
+    except (FileNotFoundError, subprocess.SubprocessError):
+        return True, ""  # openssl unavailable — header check already passed, don't block
+    if r.returncode != 0:
+        return False, ("invalid or corrupt certificate" if kind == "cert"
+                       else "invalid or corrupt private key")
+    return True, ""
+
 async def handle_settings(request):
     if request.method == "POST":
         data = await request.post()
@@ -774,21 +918,53 @@ async def handle_settings(request):
             lines = [l for l in lines if not l.startswith(f"{key}=")]
             if val:
                 lines.append(f"{key}={val}")
-        for file_key, env_key in [("cert_file", "WEBMUX_CERT"), ("key_file", "WEBMUX_KEY")]:
+        cert_errors = []
+        for file_key, env_key, kind in [("cert_file", "WEBMUX_CERT", "cert"),
+                                         ("key_file", "WEBMUX_KEY", "key")]:
             upload = data.get(file_key)
             if upload and hasattr(upload, "file") and upload.filename:
+                raw = upload.file.read()
+                ok, err = _validate_pem(raw, kind)
+                if not ok:
+                    # Reject a bad upload outright — writing it would break the
+                    # HTTPS listener on restart and lock out remote access.
+                    cert_errors.append(f"{upload.filename}: {err}")
+                    continue
                 dest = CONFIG_DIR / upload.filename
-                dest.write_bytes(upload.file.read())
+                dest.write_bytes(raw)
+                if kind == "key":
+                    try: dest.chmod(0o600)
+                    except OSError: pass
                 lines = [l for l in lines if not l.startswith(f"{env_key}=")]
                 lines.append(f"{env_key}={dest}")
+        if cert_errors:
+            # Don't touch env or restart — surface the error and keep serving.
+            def _esc(s): return s.replace("&", "&amp;").replace("<", "&lt;").replace('"', "&quot;")
+            err_html = ('<div class="settings-msg" style="background:rgba(224,85,85,0.12);'
+                        'color:#e05555">Not saved — ' + "; ".join(_esc(e) for e in cert_errors)
+                        + '</div>')
+            return web.Response(text=_settings_html(err_html), content_type="text/html")
         env_file.write_text("\n".join(lines) + "\n")
         import threading
         def _delayed_restart():
             import time; time.sleep(1)
-            subprocess.Popen(["open", "/Applications/Webmux.app"])
+            # Relaunch the standalone .app if present (bundled install); brew/launchd
+            # installs have no such app and rely on launchd to respawn after exit.
+            app = "/Applications/Webmux.app"
+            if os.path.isdir(app):
+                subprocess.Popen(["open", app])
             os._exit(0)
         threading.Thread(target=_delayed_restart, daemon=True).start()
-        return web.Response(text=_settings_html('<div class="settings-msg">Saved. Restarting...</div>'),
+        # The server exits and launchd/app relaunches it; the page that POSTed is
+        # now talking to a dead process, so poll until the new one answers and then
+        # reload — otherwise it hangs on "Restarting..." forever.
+        restart_msg = ('<div class="settings-msg">Saved. Restarting…</div>'
+                       '<script>(function(){'
+                       'function ping(){fetch(location.origin+"/settings",{cache:"no-store"})'
+                       '.then(function(r){if(r.ok){location.href=location.origin;}else{setTimeout(ping,1000);}})'
+                       '.catch(function(){setTimeout(ping,1000);});}'
+                       'setTimeout(ping,2000);})();</script>')
+        return web.Response(text=_settings_html(restart_msg),
                             content_type="text/html")
     return web.Response(text=_settings_html(), content_type="text/html")
 
@@ -1065,6 +1241,7 @@ HTML = r"""<!DOCTYPE html>
 <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-web-links@0.11.0/lib/addon-web-links.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-canvas@0.7.0/lib/addon-canvas.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@xterm/addon-clipboard@0.1.0/lib/addon-clipboard.min.js"></script>
 <script>if(localStorage.getItem('webmux-theme')==='light')document.documentElement.classList.add('light');</script>
 <style>
   :root {
@@ -1089,6 +1266,19 @@ HTML = r"""<!DOCTYPE html>
     --mono: 'JetBrains Mono', monospace;
     --sidebar-w: 260px;
     --radius: 10px;
+    /* Sidebar tree — VS Code-style even indent staircase. Row left edge is
+       fixed; each level's TEXT is pushed one --tree-step deeper via padding.
+       Carets are absolutely positioned in the 16px slot just left of the text,
+       so caret width never shifts text alignment. One vertical guide line runs
+       down each expanded category, aligned to the project caret column. */
+    --tree-step: 16px;
+    --tree-cat: 14px;    /* category label text x */
+    --tree-proj: 30px;   /* project name text x   (cat + step) */
+    --tree-sess: 46px;   /* session name text x   (proj + step) */
+    --tree-caret: 16px;  /* caret slot width */
+    --tree-font-base: 14px;           /* one font size for the whole tree… */
+    --tree-font-scale: 1;             /* …scaled by the sidebar A-/A+ control */
+    --tree-font: calc(var(--tree-font-base) * var(--tree-font-scale));
   }
 
   body.light, html.light {
@@ -1170,7 +1360,19 @@ HTML = r"""<!DOCTYPE html>
     color: var(--text-muted);
     text-transform: uppercase;
     letter-spacing: 0.08em;
+    display: flex; align-items: center; justify-content: space-between;
   }
+  /* Font controls stay hidden until you hover the Projects header — font size
+     is a rare tweak, so it shouldn't sit there as permanent visual noise. */
+  .sb-font-controls { display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s; }
+  .sidebar-section:hover .sb-font-controls { opacity: 1; }
+  .sb-font-btn {
+    width: 20px; height: 18px; border-radius: 4px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11px; letter-spacing: 0; color: var(--text-muted);
+    cursor: pointer; transition: background 0.12s, color 0.12s;
+  }
+  .sb-font-btn:hover { background: var(--bg-sidebar-hover); color: var(--accent); }
 
   #session-list {
     flex: 1;
@@ -1184,44 +1386,59 @@ HTML = r"""<!DOCTYPE html>
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 12px 14px;
+    padding: 6px 14px;
     border-radius: var(--radius);
     cursor: pointer;
-    transition: all 0.15s ease;
-    margin-bottom: 2px;
+    transition: background 0.12s ease;
+    margin-bottom: 1px;
     position: relative;
   }
   .session-item.dragging { opacity: 0.4; }
   .session-item.drag-over { border-top: 2px solid var(--accent); margin-top: -2px; }
   .session-item:hover { background: var(--bg-sidebar-hover); }
   .session-item.active { background: rgba(232,168,73,0.06); }
-  .session-item.active::before {
+  .session-item.active::after {
     content: '';
     position: absolute;
     left: 0; top: 50%;
     transform: translateY(-50%);
-    width: 3px; height: 20px;
+    width: 3px; height: 18px;
     background: var(--accent);
     border-radius: 0 3px 3px 0;
   }
 
-  .session-dot {
-    width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
-  }
+  /* Status dot — retired from the sidebar (a wall of identical green dots
+     carried no signal). Kept for the Cmd+K palette + history list only. */
+  .session-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
   .session-dot.active { background: var(--green); box-shadow: 0 0 6px var(--green-dim); }
-  .session-dot.idle { background: var(--text-muted); opacity: 0.4; }
-  .session-dot.unread { background: var(--accent); box-shadow: 0 0 6px var(--accent-glow); }
+  .session-dot.hist-dot {
+    width: 6px; height: 6px;
+    border: 1px solid var(--text-muted); background: transparent; opacity: 0.6;
+  }
 
   .session-info { flex: 1; overflow: hidden; }
   .session-name {
-    font-size: 16px; font-weight: 500; white-space: nowrap;
+    font-size: var(--tree-font); font-weight: 400; white-space: nowrap;
     overflow: hidden; text-overflow: ellipsis; color: var(--text-dim);
   }
   .session-item.active .session-name { color: var(--text); }
   .session-item:hover .session-name { color: var(--text); }
+  /* Ended (not-live) sessions read dimmed. */
+  .session-item.dead .session-name { color: var(--text-muted); }
+  /* Unread (inbox model): new output since you last opened it → a LEADING dot
+     before the name, like an unread email. On the left so it never collides
+     with the rename/kill actions that slide in from the right on hover.
+     Cleared the moment you view the session. */
+  .session-item.unread .session-name::before,
+  .repo-group.unread .repo-name::before {
+    content: ''; display: inline-block;
+    width: 7px; height: 7px; border-radius: 50%; margin-right: 7px;
+    vertical-align: middle;
+    background: var(--accent); box-shadow: 0 0 6px var(--accent-glow);
+  }
   .session-path {
-    font-size: 12px; color: var(--text-muted); white-space: nowrap;
-    overflow: hidden; text-overflow: ellipsis; margin-top: 2px;
+    font-size: 11px; color: var(--text-muted); white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; margin-top: 1px;
     font-family: var(--mono);
   }
 
@@ -1245,92 +1462,98 @@ HTML = r"""<!DOCTYPE html>
     transition: background 0.15s, color 0.15s; flex-shrink: 0;
   }
   .session-kill:hover { background: var(--red-dim); color: var(--red); }
-  .session-rename {
-    width: 22px; height: 18px; border-radius: 4px;
-    display: flex; align-items: center; justify-content: center;
-    color: var(--text-muted); font-size: 11px; cursor: pointer;
-    transition: background 0.15s, color 0.15s; flex-shrink: 0;
-  }
-  .session-rename:hover { background: var(--accent-dim); color: var(--accent); }
 
+  /* ===== Sidebar tree (VS Code-style): CATEGORY > PROJECT > SESSION =====
+     Even indent staircase, carets absolutely positioned, one font size, one
+     guide line per expanded category. Level = indentation + colour, not size. */
+
+  /* PROJECT (level 2) */
   .repo-group {
-    display: flex; align-items: center; gap: 7px; position: relative;
-    padding: 9px 12px; cursor: pointer; user-select: none;
-    color: var(--text-dim); font-size: 16px; font-weight: 500;
+    display: flex; align-items: center; position: relative;
+    padding: 6px 12px 6px var(--tree-proj); cursor: pointer; user-select: none;
+    color: var(--text); font-size: var(--tree-font); font-weight: 500;
     border-radius: var(--radius); margin-bottom: 1px;
-    transition: all 0.15s;
+    transition: background 0.12s, color 0.12s;
   }
-  .repo-group:hover { background: var(--bg-sidebar-hover); color: var(--text); }
-  .repo-group.has-active { color: var(--text); }
+  .repo-group:hover { background: var(--bg-sidebar-hover); }
+  /* Project containing the session you're attached to — accent bar + faint tint
+     is enough to show which project is on the terminal (even when collapsed).
+     No name recolouring: the bar+tint IS the signal, and recolouring the name
+     would just collide with the accent `unread` name. */
+  .repo-group.has-active { background: var(--bg-sidebar-active); }
+  .repo-group.has-active::after {
+    content: ''; position: absolute;
+    left: 0; top: 50%; transform: translateY(-50%);
+    width: 3px; height: 18px;
+    background: var(--accent); border-radius: 0 3px 3px 0;
+  }
   .repo-caret {
-    font-size: 11px; width: 20px; height: 20px; flex-shrink: 0;
+    position: absolute; left: calc(var(--tree-proj) - var(--tree-caret));
+    top: 50%; transform: translateY(-50%);
+    font-size: 10px; width: var(--tree-caret); height: 18px;
     display: flex; align-items: center; justify-content: center;
-    margin: -2px 0 -2px -4px; border-radius: 4px;
-    color: var(--text-muted); transition: all 0.15s;
+    color: var(--text-muted); transition: color 0.12s;
   }
-  .repo-caret:hover { background: var(--bg-sidebar); color: var(--accent); }
+  .repo-caret:hover { color: var(--accent); }
   .repo-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  /* The "+" new-session action overlays the right edge on hover (zero layout
-     width), same as session rows, so the project name gets the full row. */
   .repo-actions { padding-left: 14px; }
   .repo-new {
     width: 22px; height: 22px;
     display: flex; align-items: center; justify-content: center;
     border-radius: 4px; font-size: 16px; color: var(--text-muted);
-    transition: background 0.15s, color 0.15s;
+    transition: background 0.12s, color 0.12s;
   }
   .repo-new:hover { background: var(--accent-dim); color: var(--accent); }
-  .repo-count {
-    font-size: 10px; background: var(--bg-sidebar-hover); color: var(--text-muted);
-    border-radius: 9px; padding: 1px 7px; flex-shrink: 0;
-  }
-  .repo-group .session-dot { width: 7px; height: 7px; }
-  .session-item.nested { padding-left: 22px; }
-  /* Hierarchy indent guides (file-tree style), cheap on width:
-     - category-body: a guide down the left of all projects in a category
-     - nested session rows: a short guide tying them to their project above */
-  .category-body { border-left: 1px solid var(--border); margin-left: 10px; }
-  .session-item.nested::before {
-    content: ''; position: absolute;
-    left: 16px; top: 0; bottom: 0; width: 1px;
-    background: var(--border);
-  }
-  .session-item.nested.active::before,
-  .session-item.nested.live::before { background: var(--border-light); }
 
-  .category-header {
-    display: flex; align-items: center; gap: 6px;
-    padding: 10px 12px 6px 12px; cursor: pointer; user-select: none;
-    color: var(--text); font-size: 15px; font-weight: 700;
-    text-transform: uppercase; letter-spacing: 0.05em;
-    transition: all 0.15s; border-radius: 4px;
+  /* SESSION (level 3) — same font size, dimmer, one step deeper, no caret. */
+  .session-item.nested { padding-left: var(--tree-sess); }
+
+  /* One guide line down each expanded category, aligned to the PROJECT caret
+     column (a single, consistent vertical rule — not per-row lines). */
+  .category-body { position: relative; }
+  .category-body::before {
+    content: ''; position: absolute;
+    left: calc(var(--tree-proj) - var(--tree-caret) / 2 - 1px);
+    top: 0; bottom: 4px; width: 1px; background: var(--border);
   }
-  .category-header:hover { background: var(--bg-sidebar-hover); }
+
+  /* CATEGORY (level 1) — section header: smallest indent, uppercase label. */
+  .category-header {
+    display: flex; align-items: center; position: relative;
+    padding: 12px 12px 5px var(--tree-cat); cursor: pointer; user-select: none;
+    color: var(--text-muted); font-size: 11px; font-weight: 600;
+    text-transform: uppercase; letter-spacing: 0.06em;
+    transition: color 0.12s; border-radius: 4px;
+  }
+  .category-header:hover { color: var(--text-dim); }
+  .category-header .repo-caret {
+    left: calc(var(--tree-cat) - var(--tree-caret));
+    font-size: 9px;
+  }
   .category-header.drag-over { background: var(--accent-dim); outline: 1px dashed var(--accent); }
-  .category-header.uncat { color: var(--text-muted); font-weight: 500; }
+  .category-header.uncat { color: var(--text-muted); }
   .cat-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .cat-del { opacity: 0; color: var(--text-muted); font-size: 15px; transition: all 0.15s; }
+  .cat-del { opacity: 0; color: var(--text-muted); font-size: 14px; transition: all 0.15s; }
   .category-header:hover .cat-del { opacity: 0.5; }
   .cat-del:hover { opacity: 1 !important; color: var(--red); }
-  .cat-rename { opacity: 0; color: var(--text-muted); font-size: 12px; transition: all 0.15s; }
+  .cat-rename { opacity: 0; color: var(--text-muted); font-size: 11px; transition: all 0.15s; margin-left: 4px; }
   .category-header:hover .cat-rename { opacity: 0.5; }
   .cat-rename:hover { opacity: 1 !important; color: var(--accent); }
   .repo-group.dragging { opacity: 0.4; }
   .repo-group.drag-over { background: var(--accent-dim); outline: 1px dashed var(--accent); outline-offset: -1px; }
 
   /* Layer 2: session-history rows (a conversation; live or resumable) */
-  .session-item.hist { padding-top: 7px; padding-bottom: 7px; }
-  .session-item.hist .session-name { font-weight: 400; font-size: 14px; }
+  .session-item.hist { padding-top: 6px; padding-bottom: 6px; }
+  .session-item.hist .session-name { font-weight: 400; font-size: var(--tree-font); }
   .session-item.hist:not(.live) .session-name { color: var(--text-muted); }
   .session-item.hist:not(.live):hover .session-name { color: var(--text-dim); }
   .session-item.hist .session-path { font-size: 11px; opacity: 0.75; }
-  /* hollow dot = a non-running (resumable) conversation */
   .session-dot.hist-dot {
     width: 6px; height: 6px;
     border: 1px solid var(--text-muted); background: transparent; opacity: 0.6;
     box-shadow: none;
   }
-  .conv-loading.nested { padding: 7px 12px 7px 30px; font-size: 11px; color: var(--text-muted); font-style: italic; }
+  .conv-loading.nested { padding: 7px 12px 7px var(--tree-sess); font-size: 11px; color: var(--text-muted); font-style: italic; }
 
   .history-section { color: var(--text-muted); font-size: 11px; }
   .history-item {
@@ -1373,6 +1596,19 @@ HTML = r"""<!DOCTYPE html>
     background: var(--bg-sidebar-hover);
   }
   .sb-icon.busy { color: var(--accent); }
+
+  /* Unified icon system: every toolbar/status glyph is an inline Lucide-style
+     line SVG (currentColor, one stroke weight + cap), replacing the old mix of
+     emoji + dingbats + ad-hoc SVGs. */
+  svg { display: inline-block; vertical-align: middle; }
+  .sb-icon svg { width: 18px; height: 18px; }
+  .upload-btn svg, #sidebar-toggle svg { width: 15px; height: 15px; }
+  .sb-icon svg, .upload-btn svg, #sidebar-toggle svg {
+    fill: none; stroke: currentColor; stroke-width: 2;
+    stroke-linecap: round; stroke-linejoin: round;
+  }
+  .upload-btn { display: inline-flex; align-items: center; gap: 6px; }
+  .upload-btn.icon-only { gap: 0; }
 
   /* --- Toggle --- */
   #sidebar-toggle {
@@ -1698,21 +1934,27 @@ HTML = r"""<!DOCTYPE html>
       <div class="sidebar-subtitle">tmux in your browser</div>
     </div>
   </div>
-  <div class="sidebar-section">Projects</div>
+  <div class="sidebar-section">
+    <span>Projects</span>
+    <span class="sb-font-controls">
+      <span class="sb-font-btn" onclick="changeSidebarFont(-1)" title="Smaller sidebar text">A-</span>
+      <span class="sb-font-btn" onclick="changeSidebarFont(1)" title="Larger sidebar text">A+</span>
+    </span>
+  </div>
   <div id="session-list"></div>
   <div class="sidebar-section history-section" id="history-header" style="display:none">History</div>
   <div id="history-list"></div>
   <div class="sidebar-bottom">
-    <button class="sb-icon" onclick="openModal()" title="Open project">&#8599;</button>
-    <button class="sb-icon" onclick="newProject()" title="New project">&#43;</button>
-    <button class="sb-icon" onclick="addCategory()" title="New category">&#9712;</button>
-    <button class="sb-icon" id="restart-all-btn" onclick="restartAll()" title="Restart all Claude sessions">&#x21bb;</button>
-    <button class="sb-icon" onclick="toggleSidebar()" title="Hide sidebar">&#x2039;</button>
+    <button class="sb-icon" onclick="openModal()" title="Open project"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></button>
+    <button class="sb-icon" onclick="newProject()" title="New project"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+    <button class="sb-icon" onclick="addCategory()" title="New category"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v4M10 13h4"/></svg></button>
+    <button class="sb-icon" id="restart-all-btn" onclick="restartAll()" title="Restart all Claude sessions"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>
+    <button class="sb-icon" onclick="toggleSidebar()" title="Hide sidebar"><svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
   </div>
 </div>
 
 <div id="main-area">
-  <div id="sidebar-toggle" onclick="toggleSidebar()" title="Show sidebar">&#x203A;</div>
+  <div id="sidebar-toggle" onclick="toggleSidebar()" title="Show sidebar"><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></div>
   <div id="terminal-container"></div>
   <div id="drop-overlay"><span class="drop-text">Drop files to attach</span></div>
   <input type="file" id="file-input" multiple />
@@ -1732,15 +1974,15 @@ HTML = r"""<!DOCTYPE html>
       <span class="mkey" onclick="sendKey('\x1b[B')">↓</span>
     </span>
     <span style="flex:1"></span>
-    <span class="upload-btn" onclick="document.getElementById('file-input').click()" title="Attach files">&#128206; attach</span>
+    <span class="upload-btn" onclick="document.getElementById('file-input').click()" title="Attach files"><svg viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg><span class="btn-label">attach</span></span>
     <span class="font-controls">
       <span class="font-btn" onclick="changeFontSize(-1)" title="Smaller (Ctrl+-)">A-</span>
       <span id="font-size-display">18</span>
       <span class="font-btn" onclick="changeFontSize(1)" title="Larger (Ctrl+=)">A+</span>
     </span>
     <span id="term-size">—</span>
-    <span id="theme-toggle" class="upload-btn" onclick="toggleTheme()" title="Toggle theme"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg></span>
-    <a href="/settings" class="upload-btn" title="Settings" style="text-decoration:none">&#9881;</a>
+    <span id="theme-toggle" class="upload-btn icon-only" onclick="toggleTheme()" title="Toggle theme"><svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg></span>
+    <a href="/settings" class="upload-btn icon-only" title="Settings" style="text-decoration:none"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></a>
   </div>
 </div>
 
@@ -1862,6 +2104,19 @@ function initTerminal() {
   term.loadAddon(fitAddon);
   try { term.loadAddon(new WebLinksAddon.WebLinksAddon()); } catch(e) {}
 
+  // Remote-only: enable xterm's OSC 52 clipboard handling. Locally you copy by
+  // mouse-selecting (native, secure localhost), so we leave that path untouched.
+  // Over a remote origin the terminal has no selectable DOM text (Claude Code's
+  // fullscreen renderer paints to a canvas), but tmux/CC still emit the selection
+  // as an OSC 52 sequence on mouse-select. This addon is what turns that into
+  // navigator.clipboard.writeText — without it xterm 5.x drops OSC 52 entirely,
+  // which is why remote copy silently did nothing before.
+  var _h = location.hostname;
+  var _isLocal = (_h === 'localhost' || _h === '127.0.0.1' || _h === '[::1]');
+  if (!_isLocal && window.ClipboardAddon) {
+    try { term.loadAddon(new ClipboardAddon.ClipboardAddon()); } catch(e) {}
+  }
+
   if (document.body.classList.contains('light')) updateTerminalTheme(true);
 
   var container = document.getElementById('terminal-container');
@@ -1929,7 +2184,9 @@ function loadConversations(cwd) {
 // then attach. It then becomes a running session within that project.
 function resumeConversation(cwd, convId) {
   var base = cwd.replace(/\/+$/, '').split('/').pop() || 'session';
-  var name = (base + '-' + convId.slice(0, 6)).replace(/[^A-Za-z0-9_.-]/g, '-');
+  // Strip '.' too — a dotted tmux name (e.g. dir "next.js") breaks every later
+  // `tmux -t <name>` command. Backend re-sanitizes, but keep the client honest.
+  var name = (base + '-' + convId.slice(0, 6)).replace(/[^A-Za-z0-9_-]+/g, '-').replace(/-+/g, '-');
   fetch('/api/sessions/create', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -2086,6 +2343,13 @@ function loadSessions() {
     .then(function(r) { return r.json(); })
     .then(function(data) {
       sessions = data;
+      // Inbox baseline: the first time we ever see a session, record its current
+      // activity as "seen" — so it starts read, and only NEW output after that
+      // marks it unread. (Without this, lastSeenActivity stays undefined and the
+      // unread dot never fires.) The attached session is always kept read.
+      data.forEach(function(s) {
+        if (lastSeenActivity[s.name] === undefined) lastSeenActivity[s.name] = s.activity || 0;
+      });
       if (activeSession) {
         var cur = data.find(function(s) { return s.name === activeSession; });
         if (cur) lastSeenActivity[activeSession] = cur.activity || 0;
@@ -2106,6 +2370,13 @@ function loadSessions() {
         if (found) connectSession(target);
       }
     });
+}
+
+// Sanitize a name the same way the backend clean_name() does (spaces + unsafe
+// chars → '-', collapse, trim) so a conversation name and its tmux session name
+// compare equal even though one may keep spaces.
+function treeCleanName(s) {
+  return String(s || '').trim().replace(/[^A-Za-z0-9_-]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').toLowerCase();
 }
 
 // --- Project order (by cwd) persistence ---
@@ -2195,23 +2466,38 @@ function attachTip(el, nameHtml, metaHtml) {
   });
 }
 
-// Map live tmux sessions in a project to conversation ids.
-// Pass 1: session named "<name>-<6hex>" → conversation whose id starts with that hex.
-// Pass 2: any remaining live session → newest unclaimed conversation (claude --continue
-// resumes the most recent). Leftover live sessions (no conv to claim) returned separately.
+// Map live tmux sessions in a project to conversation ids. TWO passes only —
+// both EXACT. No mtime guessing: an unmatched session is shown as itself (its
+// tmux name, via leftover), never fused onto some other conversation.
+//   Pass 0: session.conv_id — the REAL conversation the pane's claude process
+//     is on (backend reads it from `claude --resume <id>` on the cmdline). Ground
+//     truth; immune to renames and mtime churn.
+//   Pass 1: session named "<name>-<6hex>" → conversation whose id starts with
+//     that hex (how webmux names sessions it resumes).
+// Anything still unmatched — a fresh `claude -n` / `--continue` session that
+// has no id on its cmdline and no matching conversation yet — goes to leftover
+// and renders under its own tmux name. Previously a mtime "newest unclaimed"
+// Pass 2 fused these onto an unrelated old conversation (showing the wrong name
+// + size), which is the mismatch bug this removes.
 function mapLiveToConv(live, convs) {
   var map = {}, claimed = {}, leftover = [], mapped = {};
+  // Pass 0 — authoritative conv_id from the backend.
   live.forEach(function(s) {
+    if (!s.conv_id) return;
+    var hit = convs.find(function(c) { return c.id === s.conv_id && !claimed[c.id]; });
+    if (hit) { map[hit.id] = s.name; claimed[hit.id] = true; mapped[s.name] = true; }
+  });
+  // Pass 1 — exact "-<6hex>" suffix match (only for sessions still unmapped).
+  live.forEach(function(s) {
+    if (mapped[s.name]) return;
     var m = s.name.match(/-([0-9a-f]{6})$/i);
     if (!m) return;
     var hit = convs.find(function(c) { return c.id.slice(0, 6) === m[1].toLowerCase() && !claimed[c.id]; });
     if (hit) { map[hit.id] = s.name; claimed[hit.id] = true; mapped[s.name] = true; }
   });
+  // Unmatched → leftover (rendered as its own tmux name). No mtime guessing.
   live.forEach(function(s) {
-    if (mapped[s.name]) return;
-    var hit = convs.find(function(c) { return !claimed[c.id]; });
-    if (hit) { map[hit.id] = s.name; claimed[hit.id] = true; mapped[s.name] = true; }
-    else leftover.push(s);
+    if (!mapped[s.name]) leftover.push(s);
   });
   return {byConv: map, leftover: leftover};
 }
@@ -2224,15 +2510,22 @@ function makeHistoryRow(cwd, c, liveName) {
   var el = document.createElement('div');
   var isAttached = liveName && liveName === activeSession;
   var isLive = !!liveName;
+  // Unread = inbox model: this live session produced new output since you last
+  // viewed it, you're not viewing it now, AND the agent has FINISHED (Claude's
+  // own status is idle, not busy) — so the dot means "a completed answer is
+  // waiting", not "still typing". Cleared when you open it.
   var isUnread = isLive && !isAttached && (function() {
     var s = sessions.find(function(x) { return x.name === liveName; });
-    return s && s.activity && lastSeenActivity[liveName] !== undefined && s.activity > lastSeenActivity[liveName];
+    return s && !s.busy && s.activity && lastSeenActivity[liveName] !== undefined && s.activity > lastSeenActivity[liveName];
   })();
-  el.className = 'session-item nested hist' + (isAttached ? ' active' : '') + (isLive ? ' live' : '');
+  el.className = 'session-item nested hist' + (isAttached ? ' active' : '') + (isLive ? ' live' : '') + (isUnread ? ' unread' : '') + (isLive ? '' : ' dead');
   // Title priority: Claude Code's own session name (set via /rename) → webmux
-  // display name (for ended sessions Claude can't rename) → summary → hashcode.
+  // display name (for ended sessions Claude can't rename) → summary → the live
+  // tmux session name (the name the user typed when creating it, before Claude
+  // has a summary/rename) → hashcode. The tmux-name fallback is why a freshly
+  // created session shows the name you typed instead of a random id.
   var customName = groupCfg.names && groupCfg.names[c.id];
-  var title = c.claude_name || customName || c.summary || c.id.slice(0, 8);
+  var title = c.claude_name || customName || c.summary || (isLive ? liveName : '') || c.id.slice(0, 8);
   // For a live session, the tmux pane's CURRENT branch beats the conversation's
   // historical branch (you may have checked out a different branch since).
   var branch = c.branch;
@@ -2244,15 +2537,12 @@ function makeHistoryRow(cwd, c, liveName) {
   // Full-text tooltip meta: absolute date + branch + size (size = how much work).
   var tipMeta = [fmtDate(c.mtime), branch ? esc(branch) : '', c.size ? humanSize(c.size) : '']
     .filter(Boolean).join(' · ');
-  var dotClass = isAttached ? 'session-dot active' : (isUnread ? 'session-dot unread' : (isLive ? 'session-dot active' : 'session-dot hist-dot'));
   el.innerHTML =
-    '<span class="' + dotClass + '"></span>' +
     '<div class="session-info">' +
       '<div class="session-name">' + esc(title) + '</div>' +
       '<div class="session-path">' + meta + '</div>' +
     '</div>' +
     '<span class="row-actions">' +
-      '<span class="session-rename" title="Rename session">&#9998;</span>' +
       '<span class="session-kill" title="' + (isLive ? 'Kill session' : 'Delete conversation') + '">&times;</span>' +
     '</span>';
   var info = el.querySelector('.session-info');
@@ -2261,42 +2551,14 @@ function makeHistoryRow(cwd, c, liveName) {
     else resumeConversation(cwd, c.id);
   };
   attachTip(info, esc(title), tipMeta);
-  var doRename = function(e) { e.stopPropagation(); renameSessionRow(cwd, c, liveName); };
-  el.querySelector('.session-name').ondblclick = doRename;
-  el.querySelector('.session-rename').onclick = doRename;
+  // No webmux rename: names are Claude Code's. Rename a session with `/rename`
+  // in the terminal; webmux reflects the new name on the next refresh.
   if (isLive) {
     el.querySelector('.session-kill').onclick = function(e) { e.stopPropagation(); showConfirm(liveName, e.target); };
   } else {
     el.querySelector('.session-kill').onclick = function(e) { e.stopPropagation(); showDeleteConv(cwd, c, e.target); };
   }
   return el;
-}
-
-// Rename a session. LIVE → send Claude's official `/rename` (updates Claude Code
-// itself + /resume picker). ENDED (no live tmux) → store a webmux display name,
-// since Claude can't rename a session that isn't running.
-function renameSessionRow(cwd, c, liveName) {
-  var cur = c.claude_name || (groupCfg.names && groupCfg.names[c.id]) || c.summary || c.id.slice(0, 8);
-  var name = prompt('Session name:', cur);
-  if (name === null) return;
-  name = name.trim();
-  if (liveName) {
-    if (!name) return;
-    fetch('/api/sessions/rename-claude', {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({tmux: liveName, name: name})
-    }).then(function(r) { return r.json(); }).then(function(d) {
-      if (!d.ok) { alert('Rename failed: ' + (d.error || 'unknown')); return; }
-      // Claude writes the name async; refresh shortly to pick it up.
-      setTimeout(function() { delete convCache[cwd]; loadSessions(); }, 800);
-    });
-  } else {
-    if (!groupCfg.names) groupCfg.names = {};
-    if (name) groupCfg.names[c.id] = name;
-    else delete groupCfg.names[c.id];
-    saveGroups();
-    renderSessions();
-  }
 }
 
 function getCollapsed() {
@@ -2363,19 +2625,21 @@ function renderProjectList(projects, container, category) {
   var collapsed = getCollapsed();
   projects.forEach(function(p) {
     var hasActive = p.live.some(function(s) { return s.name === activeSession; });
+    // Project shows the unread dot when any of its live sessions has new output
+    // since you last viewed it — so a COLLAPSED project still tells you there's
+    // something to read inside (you'd never expand it otherwise).
     var anyUnread = p.live.some(function(s) {
-      return s.name !== activeSession && s.activity && lastSeenActivity[s.name] !== undefined && s.activity > lastSeenActivity[s.name];
+      return s.name !== activeSession && !s.busy && s.activity && lastSeenActivity[s.name] !== undefined && s.activity > lastSeenActivity[s.name];
     });
     var isCollapsed = (p.cwd in collapsed) ? collapsed[p.cwd] : !hasActive;
 
     var header = document.createElement('div');
-    header.className = 'repo-group' + (isCollapsed ? ' collapsed' : '') + (hasActive ? ' has-active' : '');
+    header.className = 'repo-group' + (isCollapsed ? ' collapsed' : '') + (hasActive ? ' has-active' : '') + (anyUnread ? ' unread' : '');
     header.draggable = true;
     header.dataset.cwd = p.cwd;
     header.innerHTML =
       '<span class="repo-caret" title="Expand session history">' + (isCollapsed ? '&#9656;' : '&#9662;') + '</span>' +
       '<span class="repo-name" title="' + esc(p.cwd) + '">' + esc(p.name) + '</span>' +
-      (p.live.length ? '<span class="session-dot ' + (anyUnread ? 'unread' : 'active') + '"></span>' : '') +
       '<span class="row-actions repo-actions"><span class="repo-new" title="New session in this project">&#43;</span></span>';
     // Caret toggles the session-history list; the rest of the row auto-attaches.
     header.querySelector('.repo-caret').onclick = function(e) {
@@ -2384,7 +2648,13 @@ function renderProjectList(projects, container, category) {
       var nowCollapsed = !isCollapsed;
       c[p.cwd] = nowCollapsed;
       setCollapsed(c);
-      if (!nowCollapsed) loadConversations(p.cwd); else renderSessions();
+      // Re-render IMMEDIATELY so the caret flips and the row expands/collapses
+      // on click — don't wait for the /api/conversations fetch. Expanding also
+      // kicks off loadConversations(), which re-renders again once the history
+      // arrives. (Previously expand only re-rendered inside the fetch callback,
+      // so a cold expand felt laggy and a cached one didn't visibly respond.)
+      if (!nowCollapsed) loadConversations(p.cwd);
+      renderSessions();
     };
     // + → spawn a fresh claude session in this project's cwd (no resume).
     header.querySelector('.repo-new').onclick = function(e) {
@@ -2413,32 +2683,23 @@ function renderProjectList(projects, container, category) {
     container.appendChild(header);
     if (isCollapsed) return;
 
-    // Layer 2: session history for this project.
-    var convs = convCache[p.cwd];
-    if (convs === undefined) {
-      loadConversations(p.cwd);
-      var loading = document.createElement('div');
-      loading.className = 'conv-loading nested';
-      loading.textContent = 'Loading…';
-      container.appendChild(loading);
-      return;
-    }
-    var liveMap = mapLiveToConv(p.live, convs);
-    // Live sessions first, then past/resumable — but DO NOT reorder within the
-    // live group when you attach. Each row stays exactly where it is; attaching
-    // only adds the highlight/dot. `convs` is the stable source order (only
-    // changes when a NEW conversation appears), so a session never jumps slot.
-    var liveRows = [], pastRows = [];
-    convs.forEach(function(c) {
-      var ln = liveMap.byConv[c.id] || null;
-      (ln ? liveRows : pastRows).push({c: c, ln: ln});
+    // Layer 2: ONE row per live tmux session — 1:1, no conversation matching.
+    // webmux tracks SESSIONS; switching between a session's conversations is
+    // Claude Code's own job (press ← in the terminal). This is why the whole
+    // conv_id-guessing / mtime / leftover / past-conversation machinery is gone:
+    // a session is a session, shown by its Claude name (falls back to tmux name).
+    var seenSess = {};
+    p.live.forEach(function(s) {
+      if (seenSess[s.name]) return;          // defensive: one row per tmux session
+      seenSess[s.name] = true;
+      var row = {id: s.name,
+                 claude_name: s.claude_name || '',
+                 summary: s.name,
+                 branch: s.branch || '',
+                 mtime: s.activity || 0,
+                 size: 0};
+      container.appendChild(makeHistoryRow(p.cwd, row, s.name));
     });
-    // Leftover live sessions (no matching conversation, e.g. plain shell).
-    liveMap.leftover.forEach(function(s) {
-      liveRows.push({c: {id: s.name, summary: s.name, mtime: s.activity || 0, branch: s.branch || '', size: 0}, ln: s.name});
-    });
-    liveRows.forEach(function(r) { container.appendChild(makeHistoryRow(p.cwd, r.c, r.ln)); });
-    pastRows.forEach(function(r) { container.appendChild(makeHistoryRow(p.cwd, r.c, r.ln)); });
   });
 }
 
@@ -2870,6 +3131,19 @@ function changeFontSize(delta) {
   }
 }
 
+// Sidebar text size — independent of the terminal font. Scales every tree
+// level together via the --tree-font-scale CSS var (0.8×–1.4×), persisted.
+var sidebarFontScale = parseFloat(localStorage.getItem('webmux-sidebar-scale') || '1');
+function applySidebarFont() {
+  document.documentElement.style.setProperty('--tree-font-scale', sidebarFontScale);
+}
+function changeSidebarFont(dir) {
+  sidebarFontScale = Math.max(0.8, Math.min(1.4, Math.round((sidebarFontScale + dir * 0.1) * 10) / 10));
+  localStorage.setItem('webmux-sidebar-scale', sidebarFontScale);
+  applySidebarFont();
+}
+applySidebarFont();
+
 
 function updateTerminalTheme(isLight) {
   if (!term) return;
@@ -3135,8 +3409,6 @@ def _build_app():
     app.router.add_get("/api/messages", api_messages)
     app.router.add_post("/api/sessions/create", api_create_session)
     app.router.add_post("/api/projects/create", api_create_project)
-    app.router.add_post("/api/sessions/rename", api_rename_session)
-    app.router.add_post("/api/sessions/rename-claude", api_rename_claude)
     app.router.add_delete("/api/sessions/{name}", api_kill_session)
     app.router.add_post("/api/upload", api_upload)
     app.router.add_post("/api/sessions/restart-all", api_restart_all)
