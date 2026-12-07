@@ -257,18 +257,38 @@ def get_tmux_sessions():
     return sessions
 
 
+PROJECT_MARKERS = (".git", "CLAUDE.md", "package.json", "pyproject.toml", "setup.py",
+                   "Cargo.toml", "go.mod", "Gemfile", "Makefile", ".claude")
+
+
+def _is_project(path):
+    # type: (Path) -> bool
+    return any((path / m).exists() for m in PROJECT_MARKERS)
+
+
+def _child_dirs(path):
+    # type: (Path) -> List[Path]
+    try:
+        return sorted(d for d in path.iterdir() if d.is_dir() and not d.name.startswith("."))
+    except OSError:
+        return []
+
+
 def list_projects():
     # type: () -> List[Dict]
+    # Supports both layouts: DEV_ROOT/<project> and DEV_ROOT/<org>/<project>.
+    # A top-level folder is an org only if it isn't a project itself and at
+    # least one of its subfolders is; otherwise it's listed as a project.
     projects = []
     if not DEV_ROOT.is_dir():
         return projects
-    for org in sorted(DEV_ROOT.iterdir()):
-        if not org.is_dir() or org.name.startswith("."):
-            continue
-        for proj in sorted(org.iterdir()):
-            if not proj.is_dir() or proj.name.startswith("."):
-                continue
-            projects.append({"org": org.name, "name": proj.name, "path": str(proj)})
+    for top in _child_dirs(DEV_ROOT):
+        children = [] if _is_project(top) else _child_dirs(top)
+        if children and any(_is_project(c) for c in children):
+            for proj in children:
+                projects.append({"org": top.name, "name": proj.name, "path": str(proj)})
+        else:
+            projects.append({"org": "", "name": top.name, "path": str(top)})
     return projects
 
 
@@ -721,9 +741,7 @@ async def api_create_project(request):
     if not raw or ".." in raw:
         return web.json_response({"ok": False, "error": "invalid name"}, status=400)
     parts = [p for p in raw.split("/") if p]
-    # "org/name" → DEV_ROOT/org/name ; bare "name" → DEV_ROOT/leo-chang/name
-    if len(parts) == 1:
-        parts = ["leo-chang", parts[0]]
+    # "org/name" → DEV_ROOT/org/name ; bare "name" → DEV_ROOT/name
     target = DEV_ROOT.joinpath(*parts)
     try:
         target.resolve().relative_to(DEV_ROOT.resolve())
@@ -2008,7 +2026,7 @@ HTML = r"""<!DOCTYPE html>
       <input class="np-input" id="np-input" placeholder="org/name  or  name" autocomplete="off" spellcheck="false"
              onkeydown="if(event.key==='Enter')submitNewProject();if(event.key==='Escape')closeNewProject()"
              oninput="updateNewProjectHint()" />
-      <div class="np-hint" id="np-hint">Creates <span class="np-path">~/Developer/leo-chang/<span class="np-name">name</span></span></div>
+      <div class="np-hint" id="np-hint">Creates <span class="np-path">~/Developer/<span class="np-name">name</span></span></div>
     </div>
     <div class="np-actions">
       <button class="np-btn np-cancel" onclick="closeNewProject()">Cancel</button>
@@ -2388,7 +2406,7 @@ function saveProjectOrder(order) {
   localStorage.setItem('webmux-project-order', JSON.stringify(order));
 }
 
-// Label a project by the last path segment (e.g. /Users/x/Developer/leo-chang/webmux → webmux).
+// Label a project by the last path segment (e.g. /Users/x/Developer/webmux → webmux).
 function projName(cwd) { return cwd.replace(/\/+$/, '').split('/').pop() || cwd; }
 
 // Group live tmux sessions into projects keyed by cwd, ordered by saved order.
@@ -2957,11 +2975,11 @@ function filterProjects() {
   var list = document.getElementById('modal-list');
   list.innerHTML = '';
   allProjects.forEach(function(p) {
-    if (q && (p.org + '/' + p.name).toLowerCase().indexOf(q) === -1) return;
+    if (q && ((p.org ? p.org + '/' : '') + p.name).toLowerCase().indexOf(q) === -1) return;
     var el = document.createElement('div');
     el.className = 'project-item';
     el.innerHTML = '<div><div class="project-name">' + esc(p.name) + '</div>' +
-      '<div class="project-org">' + esc(p.org) + '</div></div>';
+      (p.org ? '<div class="project-org">' + esc(p.org) + '</div>' : '') + '</div>';
     el.onclick = function() { doCreate(p.name, p.path); };
     list.appendChild(el);
   });
@@ -3059,11 +3077,11 @@ function closeNewProject() {
 function updateNewProjectHint() {
   var raw = document.getElementById('np-input').value.trim().replace(/^\/+|\/+$/g, '');
   var parts = raw.split('/').filter(Boolean);
-  var org = 'leo-chang', name = 'name';
-  if (parts.length >= 2) { org = parts[0]; name = parts.slice(1).join('/'); }
+  var prefix = '', name = 'name';
+  if (parts.length >= 2) { prefix = parts.slice(0, -1).join('/') + '/'; name = parts[parts.length - 1]; }
   else if (parts.length === 1) { name = parts[0]; }
   document.getElementById('np-hint').innerHTML =
-    'Creates <span class="np-path">~/Developer/' + esc(org) + '/<span class="np-name">' + esc(name) + '</span></span>';
+    'Creates <span class="np-path">~/Developer/' + esc(prefix) + '<span class="np-name">' + esc(name) + '</span></span>';
 }
 
 function submitNewProject() {
