@@ -2302,6 +2302,23 @@ class TestInstallableApp(unittest.TestCase):
                            "-noout", "-text").stdout
         self.assertIn("IP Address:192.168.50.91", txt)
 
+    @unittest.skipUnless(Path("/usr/bin/openssl").exists(), "no system openssl")
+    def test_an_unchanged_leaf_is_not_reissued_with_libressl_either(self):
+        """macOS's /usr/bin/openssl is LibreSSL, which has no `x509 -ext`. Reading the
+        SAN with it used to fail silently, so the leaf looked stale on every 30-second
+        sync and was reissued forever. Run the whole cycle on that binary."""
+        real = wm._openssl
+
+        def libressl(*args, **kw):
+            return subprocess.run(["/usr/bin/openssl", *args], capture_output=True,
+                                  text=True, timeout=30, **kw)
+        with mock.patch.object(wm, "_openssl", side_effect=libressl):
+            self.assertTrue(wm.ensure_managed_cert(["192.168.50.83"]))
+            self.assertFalse(wm.ensure_managed_cert(["192.168.50.83"]),
+                             "an unchanged leaf was reissued")
+            self.assertTrue(wm.ensure_managed_cert(["192.168.50.91"]))
+        self.assertIs(wm._openssl, real)
+
     def test_ca_download_serves_the_certificate_never_the_key(self):
         wm.ensure_managed_cert(["192.168.50.83"])
         resp = self.run_async(wm.handle_ca_cert(self.req("GET", "/ca.crt", peer="127.0.0.1")))

@@ -2,7 +2,7 @@
 """webmux — Browser-based tmux terminal client.
 Full xterm.js terminal emulator connected to tmux sessions via WebSocket."""
 
-__version__ = "2.3.1"
+__version__ = "2.3.2"
 
 import asyncio
 import base64
@@ -311,8 +311,12 @@ def _leaf_is_current(cert, addrs):
     if _openssl("x509", "-in", str(cert), "-noout", "-checkend",
                 str(_LEAF_RENEW_DAYS * 86400)).returncode != 0:
         return False      # expiring soon
-    text = _openssl("x509", "-in", str(cert), "-noout", "-ext", "subjectAltName").stdout
-    return all("IP Address:%s" % a in text for a in addrs)
+    # `-text`, not `-ext subjectAltName`: LibreSSL (macOS's /usr/bin/openssl) has no
+    # `-ext`, and the empty output made every leaf look stale, so it was reissued on
+    # every 30-second sync. Match whole entries so .8 does not match .83.
+    text = _openssl("x509", "-in", str(cert), "-noout", "-text").stdout
+    sans = set(re.findall(r"IP Address:([0-9.]+)", text))
+    return all(a in sans for a in addrs)
 
 
 def ensure_managed_cert(addrs):
