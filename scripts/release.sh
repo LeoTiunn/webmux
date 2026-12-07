@@ -24,7 +24,7 @@ echo "==> Pushed ${TAG} (${SHA})"
 
 # 3. Update Homebrew formula
 if [ ! -d "$TAP_DIR" ]; then
-  git clone https://github.com/LeoTiunn/homebrew-tap.git "$TAP_DIR"
+  git clone git@github.com:LeoTiunn/homebrew-tap.git "$TAP_DIR"
 fi
 cd "$TAP_DIR"
 git pull -q
