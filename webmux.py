@@ -2,7 +2,7 @@
 """webmux — Browser-based tmux terminal client.
 Full xterm.js terminal emulator connected to tmux sessions via WebSocket."""
 
-__version__ = "1.20.2"
+__version__ = "1.20.3"
 
 import asyncio
 import fcntl
