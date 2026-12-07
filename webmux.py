@@ -2,10 +2,14 @@
 """webmux — Browser-based tmux terminal client.
 Full xterm.js terminal emulator connected to tmux sessions via WebSocket."""
 
-__version__ = "1.20.3"
+__version__ = "2.3.1"
 
 import asyncio
+import base64
 import fcntl
+import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import pty
@@ -17,9 +21,15 @@ import struct
 import subprocess
 import sys
 import termios
+import time
+from collections import deque
 from pathlib import Path
-from typing import Optional, List, Dict, Tuple
-from urllib.parse import unquote
+# Referenced only from `# type:` comments (31 uses), which Python never evaluates —
+# so a linter sees the import as unused and will offer to delete it. It is needed
+# for the annotations to resolve under a type checker; `ruff --fix` removed it once
+# and the loss is invisible at runtime, which is exactly why this note is here.
+from typing import Dict, List, Optional, Tuple  # noqa: F401
+from urllib.parse import urlparse
 
 from aiohttp import web
 
@@ -41,39 +51,321 @@ for _k, _v in _read_config().items():
     os.environ.setdefault(_k, _v)
 
 PORT = int(os.environ.get("WEBMUX_PORT", 3033))
-REMOTE = os.environ.get("WEBMUX_REMOTE", "").lower() in ("1", "true", "yes")
-REMOTE_PORT = int(os.environ.get("WEBMUX_REMOTE_PORT", 3034))
+# webmux serves a TERMINAL. Anything that can talk to it can read the screen and
+# type into the pty, which is a shell. The main listener is therefore loopback
+# only, always. The optional remote listener is configured further down.
 HOST = "127.0.0.1"
 DEV_ROOT = Path(os.environ.get("WEBMUX_DEV_ROOT", str(Path.home() / "Developer")))
 CLAUDE_DIR = Path.home() / ".claude" / "projects"
-AUTH_USER = os.environ.get("WEBMUX_USER", "admin") if REMOTE else ""
-AUTH_PASS = os.environ.get("WEBMUX_PASS", "") or (secrets.token_urlsafe(16) if REMOTE else "")
-CLAUDE_CMD = os.environ.get("WEBMUX_CMD", "claude --continue --dangerously-skip-permissions || claude --resume --dangerously-skip-permissions || claude --dangerously-skip-permissions")
+# Extra flags appended to every `claude` invocation, EMPTY by default.
+#
+# This used to hardcode `--dangerously-skip-permissions` in four places. Whether to
+# bypass an assistant's permission prompts is the operator's decision about their
+# own machine, not something a terminal viewer should decide for them — and a tool
+# that ships it as the default reads, correctly, as suspicious to anyone reviewing
+# the source. Set it deliberately if you want it:
+#
+#   WEBMUX_CLAUDE_FLAGS=--dangerously-skip-permissions
+#
+# in ~/.config/webmux/env. Nothing here is interpolated into a shell; the value is
+# appended to a command string that tmux `send-keys` types into the pane, so it is
+# typed exactly as a human would type it.
+CLAUDE_FLAGS = os.environ.get("WEBMUX_CLAUDE_FLAGS", "").strip()
+_F = (" " + CLAUDE_FLAGS) if CLAUDE_FLAGS else ""
+CLAUDE_CMD = os.environ.get(
+    "WEBMUX_CMD",
+    "claude --continue%s || claude --resume%s || claude%s" % (_F, _F, _F))
+
+
+# --- Remote access (optional, OFF by default) --------------------------------
+#
+# Loopback is always on. Remote adds ONE more HTTPS listener so a phone or tablet
+# on the home network can open webmux in its own browser. Each rule below has a
+# test in TestRemoteAccess:
+#   1. Off unless WEBMUX_REMOTE is set, and it will not start without a password
+#      hash and an allowed network.
+#   2. It binds only to an interface whose address is inside WEBMUX_REMOTE_ALLOW,
+#      and only peers inside that network (or WEBMUX_REMOTE_VPN, for clients of a
+#      home VPN) get past the gate. On any other network no remote listener exists.
+#   3. A login issues a random token; only its SHA-256 is stored. The password is
+#      kept as a PBKDF2 hash and is never printed or logged.
+#   4. Settings, Update and Restart-all are refused to a remote peer.
+#   5. A remote request that carries an Origin must be same-origin.
+def _env_int(key, default):
+    try:
+        return int(os.environ.get(key, "") or default)
+    except ValueError:
+        return default
+
+
+REMOTE = os.environ.get("WEBMUX_REMOTE", "").strip().lower() in ("1", "true", "yes", "on")
+REMOTE_PORT = _env_int("WEBMUX_REMOTE_PORT", 3034)
+REMOTE_ALLOW = os.environ.get("WEBMUX_REMOTE_ALLOW", "").strip()
+# Optional: the subnet a home VPN hands its clients (e.g. 10.10.10.0/24). It only
+# widens WHO may connect; it never decides where to listen, so the laptop landing
+# on a matching network elsewhere does not open a listener there.
+REMOTE_VPN = os.environ.get("WEBMUX_REMOTE_VPN", "").strip()
+AUTH_USER = os.environ.get("WEBMUX_USER", "").strip() or "admin"
+AUTH_PASS_HASH = os.environ.get("WEBMUX_PASS_HASH", "").strip()
+SESSION_DAYS = max(1, _env_int("WEBMUX_SESSION_DAYS", 7))
+AUTH_COOKIE = "webmux_session"
+AUTH_SESSIONS_FILE = CONFIG_DIR / "auth-sessions.json"
+CA_DIR = CONFIG_DIR / "ca"
+_LEAF_DAYS = 397          # Chrome rejects a leaf certificate valid for 398 days or more
+_LEAF_RENEW_DAYS = 30
+_LOOPBACK = ("127.0.0.1", "::1")
+_PBKDF2_ITERATIONS = 310000
+
+
+def hash_password(password):
+    # type: (str) -> str
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, _PBKDF2_ITERATIONS)
+    # ':' separators, not '$': a '$' in an env file gets expanded by any shell
+    # that sources it, which silently corrupts the hash.
+    return "pbkdf2_sha256:%d:%s:%s" % (_PBKDF2_ITERATIONS,
+                                       base64.b64encode(salt).decode(),
+                                       base64.b64encode(dk).decode())
+
+
+def verify_password(password, stored):
+    # type: (str, str) -> bool
+    try:
+        algo, iterations, salt, dk = stored.split(":")
+        if algo != "pbkdf2_sha256":
+            return False
+        calc = hashlib.pbkdf2_hmac("sha256", password.encode(),
+                                   base64.b64decode(salt), int(iterations))
+        return hmac.compare_digest(calc, base64.b64decode(dk))
+    except (ValueError, TypeError):
+        return False
+
+
+def _allowed_network(value=None):
+    """The configured home network, or None if it is unset or not a private IPv4
+    range of /16 or narrower. A public or very wide range is refused outright."""
+    try:
+        net = ipaddress.ip_network((REMOTE_ALLOW if value is None else value).strip(),
+                                   strict=False)
+    except ValueError:
+        return None
+    if net.version != 4 or not net.is_private or net.prefixlen < 16:
+        return None
+    return net
+
+
+def _peer_allowed(peer):
+    # type: (Optional[str]) -> bool
+    nets = [n for n in (_allowed_network(), _allowed_network(REMOTE_VPN) if REMOTE_VPN else None)
+            if n is not None]
+    try:
+        ip = ipaddress.ip_address(peer or "")
+    except ValueError:
+        return False
+    return any(ip in n for n in nets)
+
+
+def _local_ipv4_addresses():
+    # type: () -> List[str]
+    try:
+        out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return re.findall(r"^\s*inet (\d+\.\d+\.\d+\.\d+)", out, re.M)
+
+
+def remote_bind_addresses():
+    """The interface addresses inside the allowed network. Empty when this machine
+    is not on that network, which means the remote listener does not exist."""
+    net = _allowed_network()
+    if net is None:
+        return []
+    return [a for a in _local_ipv4_addresses() if ipaddress.ip_address(a) in net]
+
+
+def suggested_allow_network():
+    """The /24 of the first private, non-loopback address, as a Settings default."""
+    for a in _local_ipv4_addresses():
+        ip = ipaddress.ip_address(a)
+        if ip.is_private and not ip.is_loopback and not ip.is_link_local:
+            return str(ipaddress.ip_network(a + "/24", strict=False))
+    return ""
+
+
+def remote_problems():
+    # type: () -> List[str]
+    """Why the remote listener cannot run, or [] if it can."""
+    problems = []
+    if not AUTH_PASS_HASH:
+        problems.append("no password set")
+    if _allowed_network() is None:
+        problems.append("allowed network is missing or not a private range")
+    return problems
+
+
+_auth_sessions = None  # type: Optional[Dict[str, float]]  # sha256(token) -> expiry
+
+
+def _auth_session_store():
+    # type: () -> Dict[str, float]
+    global _auth_sessions
+    if _auth_sessions is None:
+        try:
+            raw = json.loads(AUTH_SESSIONS_FILE.read_text())
+        except (OSError, ValueError):
+            raw = {}
+        now = time.time()
+        _auth_sessions = {k: float(v) for k, v in raw.items()
+                          if isinstance(v, (int, float)) and v > now}
+    return _auth_sessions
+
+
+def _save_auth_sessions():
+    store = _auth_session_store()
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = AUTH_SESSIONS_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(store))
+        tmp.chmod(0o600)
+        tmp.replace(AUTH_SESSIONS_FILE)
+    except OSError:
+        pass
+
+
+def new_auth_session():
+    # type: () -> str
+    token = secrets.token_urlsafe(32)
+    store = _auth_session_store()
+    store[hashlib.sha256(token.encode()).hexdigest()] = time.time() + SESSION_DAYS * 86400
+    _save_auth_sessions()
+    return token
+
+
+def valid_auth_session(token):
+    # type: (str) -> bool
+    if not token:
+        return False
+    expiry = _auth_session_store().get(hashlib.sha256(token.encode()).hexdigest())
+    return bool(expiry and expiry > time.time())
+
+
+def revoke_all_auth_sessions():
+    _auth_session_store().clear()
+    _save_auth_sessions()
+
+
+def cert_is_managed():
+    """True unless the operator supplied their own certificate."""
+    return not os.environ.get("WEBMUX_CERT", "").strip()
+
+
+def _local_dns_name():
+    import socket
+    return socket.gethostname().split(".")[0].lower() + ".local"
+
+
+def _openssl(*args, **kw):
+    return subprocess.run(["openssl", *args], capture_output=True, text=True,
+                          timeout=30, **kw)
+
+
+def _ca_constraint():
+    net = _allowed_network()
+    return "IP:%s/%s" % (net.network_address, net.netmask) if net else None
+
+
+def _ensure_local_ca():
+    """A CA that can sign ONLY for the home network and `*.local`.
+
+    The phone has to trust it for Chrome to install webmux as an app. The name
+    constraint is what makes that safe: even with this private key, a certificate
+    for any other address or domain fails verification on the phone."""
+    constraint = _ca_constraint()
+    if constraint is None:
+        return False
+    key, crt, mark = CA_DIR / "ca.key", CA_DIR / "ca.crt", CA_DIR / "constraint"
+    if key.exists() and crt.exists() and mark.exists() and mark.read_text() == constraint:
+        return True
+    CA_DIR.mkdir(parents=True, exist_ok=True)
+    CA_DIR.chmod(0o700)
+    r = _openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
+                 "-keyout", str(key), "-out", str(crt), "-days", "3650",
+                 "-subj", "/CN=webmux local CA (%s)" % _local_dns_name().split(".")[0],
+                 "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+                 "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                 "-addext", "nameConstraints=critical,permitted;%s,permitted;DNS:local"
+                 % constraint,
+                 "-addext", "subjectKeyIdentifier=hash")
+    if r.returncode != 0:
+        return False
+    key.chmod(0o600)
+    mark.write_text(constraint)
+    return True
+
+
+def _leaf_is_current(cert, addrs):
+    if not cert.exists():
+        return False
+    if _openssl("verify", "-CAfile", str(CA_DIR / "ca.crt"), str(cert)).returncode != 0:
+        return False      # not issued by the current CA (e.g. an old self-signed one)
+    if _openssl("x509", "-in", str(cert), "-noout", "-checkend",
+                str(_LEAF_RENEW_DAYS * 86400)).returncode != 0:
+        return False      # expiring soon
+    text = _openssl("x509", "-in", str(cert), "-noout", "-ext", "subjectAltName").stdout
+    return all("IP Address:%s" % a in text for a in addrs)
+
+
+def ensure_managed_cert(addrs):
+    """Make sure cert.pem/key.pem are a leaf for `addrs` signed by the local CA.
+    Returns True if a new leaf was issued. The CA is reused, so a new address
+    never makes the phone reinstall anything."""
+    if not cert_is_managed() or not _ensure_local_ca():
+        return False
+    cert, key = CONFIG_DIR / "cert.pem", CONFIG_DIR / "key.pem"
+    if _leaf_is_current(cert, addrs):
+        return False
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=str(CONFIG_DIR)) as tmp:
+        t = Path(tmp)
+        san = ",".join(["IP:%s" % a for a in addrs] + ["DNS:%s" % _local_dns_name()])
+        (t / "ext").write_text(
+            "subjectAltName=%s\n"
+            "basicConstraints=critical,CA:FALSE\n"
+            "keyUsage=critical,digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=serverAuth\n"
+            "authorityKeyIdentifier=keyid\n" % san)
+        if _openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-sha256",
+                    "-keyout", str(t / "key"), "-out", str(t / "csr"),
+                    "-subj", "/CN=%s" % _local_dns_name()).returncode != 0:
+            return False
+        if _openssl("x509", "-req", "-sha256", "-in", str(t / "csr"),
+                    "-CA", str(CA_DIR / "ca.crt"), "-CAkey", str(CA_DIR / "ca.key"),
+                    "-set_serial", "0x" + secrets.token_hex(16),
+                    "-days", str(_LEAF_DAYS), "-extfile", str(t / "ext"),
+                    "-out", str(t / "crt")).returncode != 0:
+            return False
+        (t / "key").chmod(0o600)
+        (t / "key").replace(key)
+        (t / "crt").replace(cert)
+    return True
 
 
 def _get_ssl_context():
-    if not REMOTE:
-        return None
-    cert = Path(os.environ.get("WEBMUX_CERT", str(CONFIG_DIR / "cert.pem")))
-    key = Path(os.environ.get("WEBMUX_KEY", str(CONFIG_DIR / "key.pem")))
-    if not cert.exists() or not key.exists():
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        cert = CONFIG_DIR / "cert.pem"
-        key = CONFIG_DIR / "key.pem"
-        try:
-            subprocess.run([
-                "openssl", "req", "-x509", "-newkey", "rsa:2048",
-                "-keyout", str(key), "-out", str(cert),
-                "-days", "3650", "-nodes",
-                "-subj", "/CN=webmux",
-            ], capture_output=True, check=True)
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            print("Warning: openssl not found, remote HTTPS unavailable")
-            return None
+    """TLS for the remote listener: an uploaded WEBMUX_CERT/WEBMUX_KEY if set,
+    otherwise a leaf from the local CA for this machine's home-network address."""
+    if cert_is_managed():
+        ensure_managed_cert(remote_bind_addresses())
+        cert, key = CONFIG_DIR / "cert.pem", CONFIG_DIR / "key.pem"
+    else:
+        cert = Path(os.environ["WEBMUX_CERT"])
+        key = Path(os.environ.get("WEBMUX_KEY", "") or CONFIG_DIR / "key.pem")
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(str(cert), str(key))
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        ctx.load_cert_chain(str(cert), str(key))
+    except (OSError, ssl.SSLError):
+        return None
     return ctx
-
 
 _branch_cache = {}  # type: Dict[str, Tuple[float, str]]  # cwd -> (expires_at, branch)
 _BRANCH_TTL = 30.0  # branches change rarely; cache to keep the session poll cheap
@@ -213,6 +505,24 @@ def _conv_id_for_pane(pane_pid, procs):
     return _resolve_conv_id(hit[0], hit[1])
 
 
+def conv_size(cwd, conv_id):
+    # type: (str, Optional[str]) -> int
+    """Byte size of a session's transcript, or 0 if it can't be located.
+
+    One stat() on a path derived from cwd + conversation id — no directory scan,
+    so this is safe to call for every session on the 3-second poll.
+    """
+    if not conv_id:
+        return 0
+    proj = find_project_dir(cwd)
+    if not proj:
+        return 0
+    try:
+        return os.path.getsize(proj / (conv_id + ".jsonl"))
+    except OSError:
+        return 0
+
+
 def get_tmux_sessions():
     # type: () -> List[Dict]
     import time as _time
@@ -250,46 +560,254 @@ def get_tmux_sessions():
         sessions.append({"name": name, "cwd": cwd, "status": status, "command": cmd,
                          "activity": activity, "branch": git_branch_for(cwd, now),
                          "conv_id": conv_id, "busy": (m.get("status") == "busy"),
-                         "claude_name": m.get("name", "")})
+                         # restart-all waits for THIS process to exit before it
+                         # relaunches, so it never opens the conversation twice.
+                         "claude_pid": hit[0] if hit else None,
+                         "claude_name": m.get("name", ""),
+                         # Transcript size = how much work is in this session. A
+                         # stat() on one known path, so it costs nothing; the
+                         # sidebar previously hard-coded 0 here and the size only
+                         # appeared in the resume picker, which reads the
+                         # conversation list instead.
+                         "size": conv_size(cwd, conv_id)})
     # Prune conv-id cache entries whose pid is gone (using the same snapshot).
     for dead in [p for p in _CONV_ID_CACHE if p not in procs]:
         del _CONV_ID_CACHE[dead]
     return sessions
 
 
-PROJECT_MARKERS = (".git", "CLAUDE.md", "package.json", "pyproject.toml", "setup.py",
-                   "Cargo.toml", "go.mod", "Gemfile", "Makefile", ".claude")
+# --- Session snapshot / restore across reboots -------------------------------
+#
+# A reboot kills the tmux server, so every session disappears — and Claude's own
+# registry (~/.claude/sessions/<pid>.json) is a list of LIVE pids, so it dies
+# with them. What survives is the conversation transcript
+# (~/.claude/projects/<slug>/<sessionId>.jsonl), which is a plain file.
+#
+# So webmux periodically writes a snapshot of {tmux name, cwd, conv_id} for
+# every live session, and on startup — if tmux has no sessions at all, i.e. we
+# just booted — replays it by recreating each tmux session and running
+# `claude --resume <conv_id>` in it. The conversation comes back intact.
+
+SNAPSHOT_FILE = CONFIG_DIR / "sessions.json"
+SNAPSHOT_VERSION = 1
+# Stagger resumes: 35 `claude --resume` processes starting at once pins the CPU
+# and some lose the race for the terminal. One every RESTORE_STAGGER seconds.
+RESTORE_STAGGER = float(os.environ.get("WEBMUX_RESTORE_STAGGER", "1.5"))
+RESTORE_ENABLED = os.environ.get("WEBMUX_RESTORE", "on").lower() not in ("0", "off", "false", "no")
 
 
-def _is_project(path):
-    # type: (Path) -> bool
-    return any((path / m).exists() for m in PROJECT_MARKERS)
+def save_snapshot(sessions=None):
+    # type: (Optional[List[Dict]]) -> Dict
+    """Persist the current session list so a reboot can be undone.
 
-
-def _child_dirs(path):
-    # type: (Path) -> List[Path]
+    Only sessions with a real conversation id are worth recording — without one
+    there is nothing to `--resume` into, and recreating a bare shell adds noise.
+    Never raises: a failed snapshot must not break the session poll.
+    """
+    if sessions is None:
+        sessions = get_tmux_sessions()
+    entries = []
+    for s in sessions:
+        if not _valid_conv_id(s.get("conv_id")):
+            continue
+        entries.append({
+            "name": s.get("name", ""),
+            "cwd": s.get("cwd", ""),
+            "conv_id": s.get("conv_id"),
+            "claude_name": s.get("claude_name", ""),
+            "activity": s.get("activity", 0),
+        })
+    # NEVER let an empty result overwrite a good snapshot. tmux can be empty
+    # because we just booted (restore hasn't run/finished yet) or because tmux
+    # is momentarily unreachable — clobbering the file in that window would
+    # permanently lose the very list we need to restore from.
+    if not entries and load_snapshot():
+        return {"ok": True, "count": 0, "skipped": "refusing to overwrite with empty"}
+    payload = {"version": SNAPSHOT_VERSION, "saved_at": int(time.time()),
+               "sessions": entries}
     try:
-        return sorted(d for d in path.iterdir() if d.is_dir() and not d.name.startswith("."))
-    except OSError:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        # Write-then-rename so a crash mid-write can't leave a truncated file
+        # that would silently restore nothing.
+        tmp = SNAPSHOT_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2))
+        tmp.replace(SNAPSHOT_FILE)
+        return {"ok": True, "count": len(entries)}
+    except OSError as e:
+        return {"ok": False, "error": str(e)}
+
+
+def load_snapshot():
+    # type: () -> List[Dict]
+    """Read the saved session list; [] if missing/corrupt/wrong version."""
+    try:
+        payload = json.loads(SNAPSHOT_FILE.read_text())
+    except (OSError, json.JSONDecodeError):
         return []
+    if not isinstance(payload, dict) or payload.get("version") != SNAPSHOT_VERSION:
+        return []
+    out = []
+    for e in payload.get("sessions") or []:
+        if not isinstance(e, dict):
+            continue
+        # Re-validate on the way OUT too: conv_id is interpolated into a shell
+        # command, and the file on disk is user-editable.
+        if not _valid_conv_id(e.get("conv_id")):
+            continue
+        if not e.get("name") or not e.get("cwd"):
+            continue
+        out.append(e)
+    # Most recently active first, so the sessions you care about come back first.
+    out.sort(key=lambda e: e.get("activity") or 0, reverse=True)
+    return out
+
+
+def _snapshot_saved_at():
+    # type: () -> int
+    try:
+        return int(json.loads(SNAPSHOT_FILE.read_text()).get("saved_at") or 0)
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return 0
+
+
+def tmux_session_names():
+    # type: () -> List[str]
+    try:
+        out = subprocess.check_output(["tmux", "list-sessions", "-F", "#{session_name}"],
+                                      text=True, stderr=subprocess.DEVNULL, timeout=5)
+    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
+        return []
+    return [l.strip() for l in out.splitlines() if l.strip()]
+
+
+async def restore_snapshot(force=False):
+    # type: (bool) -> Dict
+    """Recreate the saved sessions, resuming each conversation.
+
+    Skips any tmux name that already exists, so this is safe to run twice and
+    can't clobber a live session. Staggered so we don't fork 35 claude processes
+    in the same instant.
+    """
+    entries = load_snapshot()
+    if not entries:
+        return {"ok": True, "restored": [], "skipped": [], "reason": "no snapshot"}
+    existing = set(tmux_session_names())
+    if existing and not force:
+        # tmux already has sessions — this isn't a fresh boot. Don't surprise the
+        # user by resurrecting things they deliberately closed.
+        return {"ok": True, "restored": [], "skipped": [e["name"] for e in entries],
+                "reason": "tmux already has sessions"}
+    restored, skipped = [], []
+    for e in entries:
+        name = clean_name(e["name"])
+        if name in existing:
+            skipped.append(name)
+            continue
+        if not os.path.isdir(e["cwd"]):
+            # The directory moved or is on an unmounted volume — resuming there
+            # would drop claude into a nonexistent cwd.
+            skipped.append(name)
+            continue
+        res = create_session(name, e["cwd"], resume_id=e["conv_id"])
+        if res.get("ok"):
+            restored.append(name)
+            existing.add(name)
+            await asyncio.sleep(RESTORE_STAGGER)
+        else:
+            skipped.append(name)
+    return {"ok": True, "restored": restored, "skipped": skipped}
 
 
 def list_projects():
     # type: () -> List[Dict]
-    # Supports both layouts: DEV_ROOT/<project> and DEV_ROOT/<org>/<project>.
-    # A top-level folder is an org only if it isn't a project itself and at
-    # least one of its subfolders is; otherwise it's listed as a project.
+    """Projects under DEV_ROOT, at depth 1 OR 2.
+
+    Depth 2 is the org/repo layout (`Developer/<org>/<repo>`). Depth 1
+    matters because "New Project" with a bare name creates `Developer/<name>` —
+    scanning only depth 2 made such a project invisible in the sidebar, which is
+    how the old hardcoded "leo-chang" org came to look necessary.
+
+    A directory holding a `.git` is a project itself, never an org, or a repo
+    checked out directly into DEV_ROOT would have its submodules listed instead
+    of itself.
+    """
     projects = []
     if not DEV_ROOT.is_dir():
         return projects
-    for top in _child_dirs(DEV_ROOT):
-        children = [] if _is_project(top) else _child_dirs(top)
-        if children and any(_is_project(c) for c in children):
+    for entry in sorted(DEV_ROOT.iterdir()):
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+        if (entry / ".git").exists():
+            projects.append({"org": "", "name": entry.name, "path": str(entry)})
+            continue
+        children = []
+        try:
+            children = [c for c in sorted(entry.iterdir())
+                        if c.is_dir() and not c.name.startswith(".")]
+        except OSError:
+            children = []
+        if children:
             for proj in children:
-                projects.append({"org": top.name, "name": proj.name, "path": str(proj)})
+                projects.append({"org": entry.name, "name": proj.name, "path": str(proj)})
         else:
-            projects.append({"org": "", "name": top.name, "path": str(top)})
+            # An empty directory is a just-created project, not an empty org.
+            projects.append({"org": "", "name": entry.name, "path": str(entry)})
     return projects
+
+
+def safe_dir(raw):
+    # type: (str) -> Optional[Path]
+    """A request-supplied directory, confined to DEV_ROOT. None if it escapes.
+
+    `directory` used to be passed from the request straight into
+    `tmux new-session -c <dir>` and `git -C <dir> checkout`, unvalidated. That is
+    not shell injection — every call here is list-form with no shell — but it did
+    let a caller point those commands at ANY directory on disk. Resolve first, then
+    compare, or `../..` walks out of the root it is supposed to be pinned to.
+    """
+    if not raw:
+        return None
+    try:
+        p = Path(raw).expanduser().resolve()
+        root = DEV_ROOT.resolve()
+    except (OSError, ValueError):
+        return None
+    if p != root and root not in p.parents:
+        return None
+    return p if p.is_dir() else None
+
+
+# A git ref, per the subset of `git check-ref-format` worth allowing here. The
+# leading-dash rejection is the point: `git checkout <branch>` with a branch of
+# `--help` or any other option-looking string is ARGUMENT injection — the value
+# stops being data and becomes a flag. List-form subprocess does not protect
+# against that, because the shell was never the problem.
+_REF_RE = re.compile(r"\A(?!-)[A-Za-z0-9._/-]{1,255}\Z")
+
+
+def safe_ref(raw):
+    # type: (str) -> Optional[str]
+    """A request-supplied branch name, or None if it is not a plausible ref."""
+    s = (raw or "").strip()
+    if not s or not _REF_RE.match(s):
+        return None
+    # git's own rules: no `..`, no trailing `.lock`, no `@{`, no leading/trailing
+    # slash or dot.
+    if ".." in s or s.endswith(".lock") or "@{" in s:
+        return None
+    if s[0] in "./" or s[-1] in "./":
+        return None
+    return s
+
+
+def safe_session(raw):
+    # type: (str) -> Optional[str]
+    """A tmux session name from a request. Same argument-injection concern as
+    `safe_ref`: `tmux send-keys -t <name>` with a name starting `-` is a flag.
+    `clean_name` already restricts the charset, so this only has to reject an
+    empty result and anything that would lead with a dash."""
+    s = clean_name(raw, fallback="")
+    return s or None
 
 
 def clean_name(raw, fallback="session"):
@@ -340,17 +858,20 @@ def create_session(name, directory, resume_id=None, fresh=False, claude_name=Non
         subprocess.run(["tmux", "new-session", "-d", "-s", name, "-c", directory],
                        check=True, capture_output=True, text=True, timeout=5)
         if resume_id:
-            cmd = "claude --resume " + resume_id + " --dangerously-skip-permissions"
+            cmd = "claude --resume " + resume_id + _F
         elif fresh:
-            # A genuinely NEW session — never --continue. Optionally name it via
-            # `claude -n <name>` so the name shows in Claude's own /resume picker.
-            # Use the same sanitizer as the tmux name so the two stay consistent
-            # (spaces → '-', not silently deleted).
-            cmd = "claude --dangerously-skip-permissions"
+            # A genuinely NEW session — never --continue.
+            #
+            # `claude_name` is still honoured for API callers, but the New Session
+            # dialog no longer asks for one: Claude Code titles its own session and
+            # overwrites anything passed here, so the field only ever collected a
+            # value that was then discarded. The sidebar reads Claude's name, not
+            # this one.
+            cmd = "claude" + _F
             if claude_name:
                 safe = clean_name(claude_name, fallback="")
                 if safe:
-                    cmd = "claude -n " + safe + " --dangerously-skip-permissions"
+                    cmd = "claude -n " + safe + _F
         else:
             cmd = CLAUDE_CMD
         if cmd:
@@ -377,37 +898,61 @@ def send_to_session(session_name, message):
         return {"ok": False, "error": str(e)}
 
 
+RESTART_EXIT_TIMEOUT = 20.0   # seconds to wait for each claude to exit
+
+
+def _pid_alive(pid):
+    # type: (int) -> bool
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 async def restart_all_sessions():
     # type: () -> Dict
-    sessions = get_tmux_sessions()
-    restarted = []
-    for s in sessions:
-        name = s["name"]
+    """Restart every Claude pane back onto ITS OWN conversation.
+
+    This used to send CLAUDE_CMD (`claude --continue`) to every pane. `--continue`
+    means "the newest conversation in this directory", so every pane sharing a
+    project came back on the same one, and Claude Code renamed the extras with a
+    random suffix. The id each pane is on is known before it exits, so resume by
+    that id and nothing else.
+
+    Panes without a claude process are left alone (`/exit` in a shell is just an
+    error). A pane whose claude has not exited by the deadline is NOT relaunched:
+    a second process on a conversation that is still open is the exact duplicate
+    this exists to prevent.
+    """
+    targets = [s for s in get_tmux_sessions()
+               if s.get("claude_pid") and _valid_conv_id(s.get("conv_id"))]
+    asked = []
+    for s in targets:
         try:
-            subprocess.run(["tmux", "send-keys", "-t", name, "/exit", "Enter"],
-                           check=True, capture_output=True, text=True)
-            restarted.append(name)
-        except subprocess.CalledProcessError:
+            subprocess.run(["tmux", "send-keys", "-t", s["name"], "/exit", "Enter"],
+                           check=True, capture_output=True, text=True, timeout=5)
+            asked.append(s)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             pass
-    if CLAUDE_CMD:
-        await asyncio.sleep(3)
-        for name in restarted:
-            try:
-                subprocess.run(["tmux", "send-keys", "-t", name, CLAUDE_CMD, "Enter"],
-                               check=True, capture_output=True, text=True)
-            except subprocess.CalledProcessError:
-                pass
-    return {"ok": True, "restarted": restarted}
-
-
-def kill_session(name):
-    # type: (str) -> Dict
-    try:
-        subprocess.run(["tmux", "kill-session", "-t", name],
-                       check=True, capture_output=True, text=True, timeout=5)
-        return {"ok": True}
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-        return {"ok": False, "error": str(e)}
+    deadline = time.monotonic() + RESTART_EXIT_TIMEOUT
+    while time.monotonic() < deadline and any(_pid_alive(s["claude_pid"]) for s in asked):
+        await asyncio.sleep(0.5)
+    restarted, skipped = [], []
+    for s in asked:
+        if _pid_alive(s["claude_pid"]):
+            skipped.append(s["name"])
+            continue
+        cmd = "claude --resume " + s["conv_id"] + _F
+        try:
+            subprocess.run(["tmux", "send-keys", "-t", s["name"], cmd, "Enter"],
+                           check=True, capture_output=True, text=True, timeout=5)
+            restarted.append(s["name"])
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            skipped.append(s["name"])
+    return {"ok": True, "restarted": restarted, "skipped": skipped}
 
 
 def find_project_dir(cwd):
@@ -423,38 +968,161 @@ def find_latest_conversation(project_dir):
     return jsonl_files[0] if jsonl_files else None
 
 
-def parse_conversation(conv_file):
-    # type: (Path) -> List[Dict]
-    messages = []
-    for line in conv_file.read_text().splitlines():
-        if not line.strip():
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        msg_type = obj.get("type")
-        if msg_type == "user":
-            content = obj.get("message", {}).get("content", "")
-            if isinstance(content, str) and content.strip():
-                messages.append({"role": "user", "text": content})
-            elif isinstance(content, list):
-                texts = [c.get("text", "") for c in content if c.get("type") == "text" and c.get("text", "").strip()]
-                if texts:
-                    messages.append({"role": "user", "text": "\n".join(texts)})
-        elif msg_type == "assistant":
-            parts = obj.get("message", {}).get("content", [])
-            texts = [p.get("text", "") for p in parts if p.get("type") == "text" and p.get("text", "").strip()]
-            tools = [p.get("name", "") for p in parts if p.get("type") == "tool_use"]
-            if texts or tools:
-                messages.append({"role": "assistant", "text": "\n\n".join(texts), "tools": tools})
-    return messages
+def parse_conversation(conv_file, keep=500):
+    # type: (Path, int) -> Tuple[List[Dict], int]
+    """Parse a transcript, retaining only the last `keep` messages.
+
+    Returns (messages, total_message_count) — total is counted while streaming so
+    the caller still knows the real length without holding every message.
+
+    STREAMS the file, and bounds what it keeps. The previous version did
+    `conv_file.read_text().splitlines()`, which materialises the whole file as one
+    string and then a second full copy as a list. Measured on a 103 MB transcript:
+    peak allocation 923 MB — NINE times the file size — of which 96.8% was
+    immediately discarded, since the only caller wants the last 500 messages.
+    Transcripts here reach 263 MB (~2.3 GB peak for one call), and CPython does
+    not return freed arenas to the OS, so every call ratcheted the process
+    footprint permanently upward: one webmux process was measured at 24 GB, which
+    filled swap and slowed the whole machine.
+
+    Note RSS lies about this (it showed 172 MB against a 24 GB footprint, because
+    the pages are compressed/swapped); use `footprint -p <pid>`.
+    """
+    messages = deque(maxlen=keep) if keep > 0 else deque()
+    total = 0
+
+    def emit(msg):
+        messages.append(msg)
+
+    try:
+        with open(conv_file) as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                msg_type = obj.get("type")
+                if msg_type == "user":
+                    content = obj.get("message", {}).get("content", "")
+                    if isinstance(content, str) and content.strip():
+                        emit({"role": "user", "text": content})
+                        total += 1
+                    elif isinstance(content, list):
+                        texts = [c.get("text", "") for c in content
+                                 if c.get("type") == "text" and c.get("text", "").strip()]
+                        if texts:
+                            emit({"role": "user", "text": "\n".join(texts)})
+                            total += 1
+                elif msg_type == "assistant":
+                    parts = obj.get("message", {}).get("content", [])
+                    texts = [p.get("text", "") for p in parts
+                             if p.get("type") == "text" and p.get("text", "").strip()]
+                    tools = [p.get("name", "") for p in parts if p.get("type") == "tool_use"]
+                    if texts or tools:
+                        emit({"role": "assistant", "text": "\n\n".join(texts), "tools": tools})
+                        total += 1
+    except OSError:
+        return [], 0
+    return list(messages), total
+
+
+# --- Child process reaping ---
+
+
+def _install_sigchld_reaper():
+    """Backstop reaper for pty children.
+
+    The explicit _reap_child() in the WebSocket teardown handles the normal
+    case, but it can be skipped entirely — e.g. the request task is cancelled,
+    or the child dies on its own while we are blocked elsewhere. Without this,
+    those become permanent zombies.
+
+    Note we do NOT use signal.SIG_IGN (which would auto-reap everything):
+    subprocess.run() elsewhere in this file needs to collect its own children's
+    exit statuses, and SIG_IGN breaks that.
+    """
+    def _handler(signum, frame):
+        # Reap every child that is ready; never block, since we are in a signal
+        # handler. ECHILD just means someone else already got them.
+        while True:
+            try:
+                pid, _status = os.waitpid(-1, os.WNOHANG)
+            except (ChildProcessError, OSError):
+                break
+            if pid == 0:
+                break
+
+    try:
+        signal.signal(signal.SIGCHLD, _handler)
+    except (ValueError, OSError):
+        # Not on the main thread, or unsupported — the explicit reap still runs.
+        pass
+
+
+def _reap_child(pid, hup_grace=2.0, kill_grace=1.0):
+    """Terminate and REAP the pty child, leaving no zombie.
+
+    MEASURED BUG (2026-08-12): the previous teardown was
+
+        os.kill(pid, signal.SIGHUP)
+        os.waitpid(pid, os.WNOHANG)
+
+    SIGHUP is asynchronous, so WNOHANG returned (0, 0) before `tmux
+    attach-session` had exited, and nothing ever waited again. Result: one
+    zombie per closed terminal connection — 113 of them after 17h of uptime,
+    all parented to the webmux pid. Zombies hold no memory (RSS 0) but each
+    occupies a PID table slot against kern.maxprocperuid (6000), so an
+    always-on server eventually cannot fork at all.
+
+    So: signal, then actually wait — but bounded, because this runs on the
+    event loop thread and must not hang the server if a child wedges.
+    """
+    def _poll(deadline):
+        while time.monotonic() < deadline:
+            try:
+                got, _status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                return True          # already reaped (likely by SIGCHLD) — fine
+            except OSError:
+                return True
+            if got == pid:
+                return True
+            time.sleep(0.02)
+        return False
+
+    # 1. Ask nicely. tmux detaches and exits on SIGHUP.
+    try:
+        os.kill(pid, signal.SIGHUP)
+    except (ProcessLookupError, OSError):
+        pass                          # gone already; still try to reap below
+
+    if _poll(time.monotonic() + hup_grace):
+        return True
+
+    # 2. It ignored SIGHUP (or is stuck in a syscall). Escalate.
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, OSError):
+        pass
+
+    # SIGKILL cannot be blocked, so this should always succeed.
+    return _poll(time.monotonic() + kill_grace)
 
 
 # --- WebSocket Terminal Handler ---
 
 
 async def terminal_ws(request):
+    # Reject BEFORE preparing the socket. Accepting the upgrade and closing after
+    # is not equivalent: the handshake has already succeeded, and pty output can
+    # reach the peer in the same turn. This is the cross-site WebSocket hijack
+    # path — see _same_origin.
+    bad = _reject_cross_origin(request)
+    if bad is not None:
+        return bad
+
     ws = web.WebSocketResponse()
     await ws.prepare(request)
 
@@ -462,7 +1130,10 @@ async def terminal_ws(request):
         await ws.close(code=4001, message=b"unauthorized")
         return ws
 
-    session_name = request.query.get("session", "")
+    # Validate before it becomes a `tmux -t <target>` argument. A name leading with
+    # `-` would be parsed as a flag; `clean_name` also strips the `.` that tmux
+    # treats as a session.window.pane separator.
+    session_name = safe_session(request.query.get("session", ""))
     if not session_name:
         await ws.close(code=4000, message=b"session required")
         return ws
@@ -503,6 +1174,35 @@ async def terminal_ws(request):
     loop = asyncio.get_event_loop()
     queue = asyncio.Queue()  # type: asyncio.Queue
 
+    # BACKPRESSURE. The reader below is a synchronous add_reader callback using
+    # put_nowait, while the consumer has to `await ws.send_bytes()`. Whenever the
+    # client drains slower than the pane produces — a phone, a remote origin, a
+    # backgrounded tab, or just `cat` on a big file — an unbounded queue grows
+    # without limit. That was a real 13 GB leak (see docs/known-bugs.md #3);
+    # reproduced at 939,537 queued chunks in 6 seconds against a slow consumer.
+    #
+    # Dropping data is NOT an option: the stream carries escape sequences, so a
+    # hole in the middle corrupts the screen rather than just losing a line. So
+    # stop reading the PTY instead and let it apply its own backpressure — the
+    # kernel buffer fills, tmux blocks on write, and nothing is lost. Reading
+    # resumes once the client has caught up.
+    PTY_HIGH_WATER = 256   # ~16 MB of 64 KB chunks in flight
+    PTY_LOW_WATER = 64
+    reading = [True]
+    closed = [False]
+
+    def resume_reading():
+        # Never re-register after teardown: master_fd is closed there, and the
+        # number can already have been reused by another connection's PTY.
+        if closed[0]:
+            return
+        if not reading[0]:
+            reading[0] = True
+            try:
+                loop.add_reader(master_fd, on_pty_read)
+            except (OSError, ValueError):
+                pass
+
     def on_pty_read():
         try:
             data = os.read(master_fd, 65536)
@@ -512,6 +1212,14 @@ async def terminal_ws(request):
                 queue.put_nowait(None)
         except OSError:
             queue.put_nowait(None)
+        # Pause at the high-water mark. Checked after the put so a single read is
+        # never dropped, only the NEXT one deferred.
+        if reading[0] and queue.qsize() >= PTY_HIGH_WATER:
+            reading[0] = False
+            try:
+                loop.remove_reader(master_fd)
+            except (OSError, ValueError):
+                pass
 
     loop.add_reader(master_fd, on_pty_read)
 
@@ -524,6 +1232,8 @@ async def terminal_ws(request):
                 await ws.send_bytes(data)
             except Exception:
                 break
+            if not reading[0] and queue.qsize() <= PTY_LOW_WATER:
+                resume_reading()
 
     sender = asyncio.create_task(send_to_ws())
 
@@ -549,15 +1259,17 @@ async def terminal_ws(request):
             elif msg.type in (web.WSMsgType.ERROR, web.WSMsgType.CLOSE):
                 break
     finally:
+        closed[0] = True
         loop.remove_reader(master_fd)
         sender.cancel()
         try:
             os.close(master_fd)
         except OSError:
             pass
+        # Signal AND wait. A bare WNOHANG here leaked a zombie per connection —
+        # see _reap_child() for the measurement.
         try:
-            os.kill(pid, signal.SIGHUP)
-            os.waitpid(pid, os.WNOHANG)
+            _reap_child(pid)
         except OSError:
             pass
 
@@ -571,24 +1283,227 @@ async def api_sessions(request):
         return web.json_response({"error": "unauthorized"}, status=401)
     return web.json_response(get_tmux_sessions())
 
+
+REPO_DIR = Path(__file__).resolve().parent
+# Where an update may come from. HARDCODED on purpose and never read from the
+# request: this endpoint fetches code and then runs it, so accepting a caller's
+# remote or ref would turn it into "download from any URL and execute".
+UPDATE_REMOTE = "origin"
+UPDATE_BRANCH = "main"
+_GIT_TIMEOUT = 45
+
+
+def _git(*args, **kw):
+    # type: (...) -> Tuple[int, str]
+    """Run git in the repo. Returns (returncode, combined output)."""
+    try:
+        p = subprocess.run(("git", "-C", str(REPO_DIR)) + args,
+                           capture_output=True, text=True,
+                           timeout=kw.get("timeout", _GIT_TIMEOUT))
+        return p.returncode, ((p.stdout or "") + (p.stderr or "")).strip()
+    except FileNotFoundError:
+        return 127, "git not found on PATH"
+    except subprocess.TimeoutExpired:
+        return 124, "git timed out — is the VPN up? the remote is only reachable on it"
+
+
+def _update_status(fetch):
+    # type: (bool) -> Dict
+    """How far behind the remote we are. `fetch` costs a network round trip."""
+    if not (REPO_DIR / ".git").exists():
+        # `pid` even here: a packaged install cannot update, but the Settings save
+        # still restarts, and its page waits for the pid to change.
+        return {"ok": False, "error": "not a git checkout — updates need one",
+                "pid": os.getpid()}
+    if fetch:
+        rc, out = _git("fetch", "--quiet", UPDATE_REMOTE, UPDATE_BRANCH)
+        if rc != 0:
+            return {"ok": False, "error": "fetch failed: " + out[-300:]}
+    rc, local = _git("rev-parse", "HEAD")
+    if rc != 0:
+        return {"ok": False, "error": local[-300:]}
+    rc, remote = _git("rev-parse", "%s/%s" % (UPDATE_REMOTE, UPDATE_BRANCH))
+    if rc != 0:
+        return {"ok": False, "error": "no remote ref yet — fetch first"}
+    rc, count = _git("rev-list", "--count", "%s..%s/%s" % (local, UPDATE_REMOTE, UPDATE_BRANCH))
+    behind = int(count) if rc == 0 and count.isdigit() else 0
+    rc, dirty = _git("status", "--porcelain")
+    return {"ok": True, "current": local[:7], "latest": remote[:7],
+            "behind": behind, "dirty": bool(dirty.strip()),
+            "version": __version__,
+            # Process identity, so the page can tell "the old process is still
+            # answering" from "the replacement is up". Polling for a 200 cannot:
+            # _schedule_restart() sleeps before exiting, so the first poll is
+            # answered by the process that is about to die, and the page reloads
+            # into the corpse.
+            "pid": os.getpid()}
+
+
+async def api_update_check(request):
+    # type: (web.Request) -> web.Response
+    """Is there anything to update to? Read-only; safe to poll."""
+    if not check_auth(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    loop = asyncio.get_event_loop()
+    res = await loop.run_in_executor(None, _update_status, True)
+    return web.json_response(res)
+
+
+async def api_update(request):
+    # type: (web.Request) -> web.Response
+    """Pull, TEST, then restart — in that order, and stop at the first failure.
+
+    Running the test suite before restarting is the whole point of doing this here
+    rather than by hand: a bad pull that leaves the module unimportable would
+    otherwise be discovered by the service failing to come back, with no obvious
+    cause. A `git pull` that breaks the tests is reported and NOT deployed; the
+    process keeps serving the code it already has.
+
+    `--ff-only` so a rewritten remote history fails loudly instead of being
+    merged, and no argument comes from the request.
+    """
+    bad = _reject_cross_origin(request)
+    if bad is not None:
+        return bad
+    if not check_auth(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+
+    loop = asyncio.get_event_loop()
+    st = await loop.run_in_executor(None, _update_status, True)
+    if not st.get("ok"):
+        return web.json_response(st, status=400)
+    if st["dirty"]:
+        return web.json_response(
+            {"ok": False, "error": "working tree has local changes — commit or discard them first"},
+            status=409)
+    if st["behind"] == 0:
+        return web.json_response({"ok": True, "updated": False,
+                                  "message": "already up to date", **st})
+
+    before = st["current"]
+    rc, out = await loop.run_in_executor(
+        None, lambda: _git("pull", "--ff-only", UPDATE_REMOTE, UPDATE_BRANCH))
+    if rc != 0:
+        return web.json_response({"ok": False, "error": "pull failed: " + out[-400:]},
+                                 status=400)
+
+    def _run_tests():
+        test = REPO_DIR / "webmux_restore_test.py"
+        if not test.exists():
+            return 0, "no test file — skipped"
+        try:
+            p = subprocess.run([sys.executable, str(test)], cwd=str(REPO_DIR),
+                               capture_output=True, text=True, timeout=180)
+            return p.returncode, ((p.stdout or "") + (p.stderr or ""))[-600:]
+        except subprocess.TimeoutExpired:
+            return 1, "tests timed out"
+
+    trc, tout = await loop.run_in_executor(None, _run_tests)
+    if trc != 0:
+        # Put the code back. Deploying a build whose own tests fail is worse than
+        # not updating, and the caller cannot see the failure once we exit.
+        await loop.run_in_executor(None, lambda: _git("reset", "--hard", before))
+        return web.json_response(
+            {"ok": False, "rolled_back_to": before,
+             "error": "tests failed after pull — not deployed", "detail": tout},
+            status=500)
+
+    rc, new = _git("rev-parse", "HEAD")
+    _schedule_restart()
+    return web.json_response({"ok": True, "updated": True, "from": before,
+                              "to": new[:7], "restarting": True})
+
+
+def _schedule_restart():
+    """Exit shortly, so the service manager starts us again on the new code."""
+    import threading
+
+    def _go():
+        import time
+        time.sleep(1)
+        os._exit(0)
+    threading.Thread(target=_go, daemon=True).start()
+
+
+async def api_snapshot(request):
+    # type: (web.Request) -> web.Response
+    """GET → what a restore would bring back. POST → snapshot now."""
+    if not check_auth(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    if request.method == "POST":
+        # The GET is read-only and the same-origin policy already stops another site
+        # reading the response; the POST writes state, so it needs the Origin check.
+        bad = _reject_cross_origin(request)
+        if bad is not None:
+            return bad
+        return web.json_response(save_snapshot())
+    entries = load_snapshot()
+    live = set(tmux_session_names())
+    return web.json_response({
+        "sessions": entries,
+        "count": len(entries),
+        "missing": [e["name"] for e in entries if clean_name(e["name"]) not in live],
+        "saved_at": _snapshot_saved_at(),
+    })
+
+
+async def api_restore(request):
+    # type: (web.Request) -> web.Response
+    """Replay the snapshot on demand (force=1 even if tmux has sessions)."""
+    # This one spawns tmux sessions and `claude --resume` processes, so it is the
+    # most consequential POST here. check_auth cannot stop a page in this machine's
+    # own browser — the peer IS loopback — which is what the Origin check is for.
+    bad = _reject_cross_origin(request)
+    if bad is not None:
+        return bad
+    if not check_auth(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    force = False
+    if request.body_exists:
+        try:
+            force = bool((await request.json()).get("force"))
+        except (json.JSONDecodeError, ValueError):
+            force = False
+    return web.json_response(await restore_snapshot(force=force))
+
 async def api_messages(request):
     if not check_auth(request):
         return web.json_response({"error": "unauthorized"}, status=401)
     session_name = request.query.get("session", "")
-    msgs = []
+    try:
+        limit = int(request.query.get("limit", "500"))
+    except ValueError:
+        limit = 500
+    # Cap what a client can ask us to hold in memory. Transcripts reach 263 MB
+    # here, and `limit=0` (meaning "everything") on one of those is what made the
+    # process footprint balloon to 24 GB.
+    if limit <= 0 or limit > 5000:
+        limit = 5000
+    msgs, total = [], 0
     for s in get_tmux_sessions():
         if s["name"] == session_name:
             proj = find_project_dir(s["cwd"])
             if proj:
                 conv = find_latest_conversation(proj)
                 if conv:
-                    msgs = parse_conversation(conv)
+                    # Bound the retention INSIDE the parser rather than slicing
+                    # afterwards — slicing still requires every message in memory
+                    # first, which was the whole problem.
+                    msgs, total = parse_conversation(conv, keep=limit)
             break
-    total = len(msgs)
-    limit = int(request.query.get("limit", "500"))
-    if limit > 0:
-        msgs = msgs[-limit:]
     return web.json_response({"total": total, "messages": msgs})
+
+async def api_dev_root(request):
+    """Where "New Project" will create things. The dialog used to hardcode
+    `~/Developer/leo-chang`, which was wrong on any machine but one."""
+    if not check_auth(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    home = str(Path.home())
+    shown = str(DEV_ROOT)
+    if shown.startswith(home):
+        shown = "~" + shown[len(home):]
+    return web.json_response({"dev_root": str(DEV_ROOT), "label": shown})
+
 
 async def api_projects(request):
     if not check_auth(request):
@@ -635,6 +1550,11 @@ def list_conversations(cwd, limit=50):
         sid = f.stem
         summary = ""
         branch = ""
+        # First line we skipped as noise. Some conversations contain NOTHING but
+        # noise (e.g. only a pasted `claude --continue`), and an empty summary
+        # makes the resume picker show a bare hashcode you can't identify — so a
+        # noisy label still beats no label.
+        fallback = ""
         try:
             with open(f) as fh:
                 for line in fh:
@@ -666,7 +1586,15 @@ def list_conversations(cwd, limit=50):
                     if (text.startswith("<") or text.startswith("Caveat:")
                             or low.startswith("below is a claude code session")
                             or low.startswith("you are reading a claude code session")
-                            or low.startswith("here is a claude code session")):
+                            or low.startswith("here is a claude code session")
+                            # Compaction handoff — every long conversation has one,
+                            # so it makes them all look alike in the resume picker.
+                            or low.startswith("this session is being continued")
+                            or low.startswith("the conversation is being continued")
+                            # A shell command the user pasted/echoed, not a prompt.
+                            or low.startswith("claude --") or low.startswith("$ ")):
+                        if not fallback:
+                            fallback = text
                         continue
                     if not summary:
                         summary = text
@@ -683,7 +1611,7 @@ def list_conversations(cwd, limit=50):
         out.append({
             "id": sid,
             "mtime": int(os.path.getmtime(f)),
-            "summary": summary[:80],
+            "summary": (summary or fallback)[:80],
             "branch": branch,
             "size": size,
             "claude_name": m.get("name", ""),   # Claude Code's own session name (/rename)
@@ -700,40 +1628,10 @@ async def api_conversations(request):
     return web.json_response(list_conversations(cwd))
 
 
-def delete_conversation(cwd, conv_id):
-    # type: (str, str) -> Dict
-    proj = find_project_dir(cwd)
-    if not proj:
-        return {"ok": False, "error": "project not found"}
-    # Guard against path traversal — conv_id must be a bare jsonl stem.
-    if "/" in conv_id or "\\" in conv_id or ".." in conv_id:
-        return {"ok": False, "error": "invalid id"}
-    f = proj / (conv_id + ".jsonl")
-    try:
-        f.resolve().relative_to(proj.resolve())
-    except ValueError:
-        return {"ok": False, "error": "path escapes project"}
-    if not f.exists():
-        return {"ok": False, "error": "not found"}
-    try:
-        f.unlink()
-    except OSError as e:
-        return {"ok": False, "error": str(e)}
-    return {"ok": True}
-
-
-async def api_delete_conversation(request):
-    if not check_auth(request):
-        return web.json_response({"error": "unauthorized"}, status=401)
-    body = await request.json()
-    cwd = body.get("cwd", "")
-    conv_id = body.get("id", "")
-    if not cwd or not conv_id:
-        return web.json_response({"ok": False, "error": "cwd and id required"}, status=400)
-    result = delete_conversation(cwd, conv_id)
-    return web.json_response(result, status=200 if result.get("ok") else 400)
-
 async def api_create_project(request):
+    bad = _reject_cross_origin(request)
+    if bad is not None:
+        return bad
     if not check_auth(request):
         return web.json_response({"error": "unauthorized"}, status=401)
     body = await request.json()
@@ -741,7 +1639,12 @@ async def api_create_project(request):
     if not raw or ".." in raw:
         return web.json_response({"ok": False, "error": "invalid name"}, status=400)
     parts = [p for p in raw.split("/") if p]
-    # "org/name" → DEV_ROOT/org/name ; bare "name" → DEV_ROOT/name
+    # "org/name" → DEV_ROOT/org/name ; bare "name" → DEV_ROOT/name.
+    #
+    # A bare name used to be forced under a hardcoded "leo-chang" org, which is
+    # wrong twice over: it buried every project one level deeper than asked for,
+    # and on anyone else's machine it invents a directory named after someone
+    # else. Type the org yourself when you want one.
     target = DEV_ROOT.joinpath(*parts)
     try:
         target.resolve().relative_to(DEV_ROOT.resolve())
@@ -751,9 +1654,13 @@ async def api_create_project(request):
         target.mkdir(parents=True, exist_ok=True)
     except OSError as e:
         return web.json_response({"ok": False, "error": str(e)}, status=500)
-    return web.json_response({"ok": True, "path": str(target), "session": parts[-1]})
+    return web.json_response({"ok": True, "path": str(target), "session": parts[-1],
+                              "dev_root": str(DEV_ROOT)})
 
 async def api_create_session(request):
+    bad = _reject_cross_origin(request)
+    if bad is not None:
+        return bad
     if not check_auth(request):
         return web.json_response({"error": "unauthorized"}, status=401)
     body = await request.json()
@@ -765,6 +1672,17 @@ async def api_create_session(request):
     branch = body.get("branch") or None
     if not name or not directory:
         return web.json_response({"ok": False, "error": "name and directory required"}, status=400)
+    # Validate at the BOUNDARY, before any of it reaches a subprocess argument.
+    safe = safe_dir(directory)
+    if safe is None:
+        return web.json_response(
+            {"ok": False, "error": "directory must be an existing directory under the projects root"},
+            status=400)
+    directory = str(safe)
+    if branch is not None:
+        branch = safe_ref(branch)
+        if branch is None:
+            return web.json_response({"ok": False, "error": "invalid branch name"}, status=400)
     # Duplicate-session guard. Opening a conversation that ALREADY has a live
     # session would spawn a SECOND tmux session on the same transcript — two
     # rows for one conversation (and two `claude` appending the same JSONL).
@@ -772,8 +1690,8 @@ async def api_create_session(request):
     # session is already on it, just return that session for the client to
     # attach instead of creating a duplicate.
     #   - resume_id: the explicit target.
-    #   - not fresh (default CLAUDE_CMD uses `claude --continue`): lands on the
-    #     directory's most-recently-modified conversation.
+    #   - not fresh: the directory's most-recently-modified conversation, which
+    #     is then resumed BY ID below.
     #   - fresh: a genuinely new conversation → never a duplicate, skip.
     target_conv = resume_id
     if not target_conv and not fresh:
@@ -784,33 +1702,41 @@ async def api_create_session(request):
         for s in get_tmux_sessions():
             if s.get("conv_id") == target_conv:
                 return web.json_response({"ok": True, "name": s["name"], "existing": True})
-    result = create_session(name, directory, resume_id=resume_id, fresh=fresh,
+    # Pass the conversation resolved above instead of letting create_session fall
+    # back to `claude --continue`, which re-derives "newest in this directory" at
+    # launch time and can land on one that another pane already holds. With no
+    # conversation in the directory at all, start a fresh one.
+    result = create_session(name, directory, resume_id=target_conv,
+                            fresh=fresh or not target_conv,
                             claude_name=claude_name, branch=branch)
     return web.json_response(result, status=200 if result.get("ok") else 500)
 
-async def api_kill_session(request):
-    if not check_auth(request):
-        return web.json_response({"error": "unauthorized"}, status=401)
-    name = unquote(request.match_info["name"])
-    if not name:
-        return web.json_response({"ok": False, "error": "name required"}, status=400)
-    result = kill_session(name)
-    return web.json_response(result, status=200 if result["ok"] else 500)
-
 async def api_restart_all(request):
+    bad = _reject_cross_origin(request)
+    if bad is not None:
+        return bad
     if not check_auth(request):
         return web.json_response({"error": "unauthorized"}, status=401)
     result = await restart_all_sessions()
     return web.json_response(result)
 
-UPLOAD_DIR = Path.home() / "Downloads" / "webmux-uploads"
+# Uploads land here. Default to /tmp/webmux-uploads, NOT ~/Downloads: ~/Downloads
+# is a macOS TCC-protected folder, so a launchd-started webmux/Claude background
+# process (no Full Disk Access) can't read files saved there — the attach flow
+# would send a path the receiving Claude session then can't open. /tmp is not
+# TCC-protected and any process can read it (note: macOS periodically clears /tmp,
+# so treat uploads as ephemeral). Override with WEBMUX_UPLOAD_DIR.
+UPLOAD_DIR = Path(os.environ.get("WEBMUX_UPLOAD_DIR", "/tmp/webmux-uploads"))
 
 async def api_upload(request):
+    bad = _reject_cross_origin(request)
+    if bad is not None:
+        return bad
     if not check_auth(request):
         return web.json_response({"error": "unauthorized"}, status=401)
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     data = await request.post()
-    session_name = data.get("session", "")
+    session_name = safe_session(data.get("session", "")) or ""
     saved_paths = []
     for key, val in data.items():
         if key == "files" and hasattr(val, "filename"):
@@ -828,54 +1754,185 @@ async def api_upload(request):
     return web.json_response({"ok": True, "paths": saved_paths})
 
 
-def check_auth(request):
-    if not REMOTE:
-        return True
-    if request.remote in ("127.0.0.1", "::1"):
-        return True
-    return request.cookies.get("webmux_auth", "") == "1"
+# Binding to 127.0.0.1 is NOT a boundary against a browser. A page on any site you
+# visit can make your browser issue requests to http://127.0.0.1:3033, and for
+# WebSockets the same-origin policy does not apply AT ALL (no preflight, no CORS).
+# Since any binary frame is written straight to the pty, a socket that a page could
+# open would be able to read the screen and type into it. Hence the Origin check
+# below, on the WebSocket and on every state-changing route.
+_LOCAL_HOSTS = frozenset(("localhost", "127.0.0.1", "::1", "[::1]"))
 
-_login_failures = {}  # ip -> (count, last_failure_time)
+
+def _same_origin(origin):
+    # type: (Optional[str]) -> bool
+    """True if `origin` is absent or points at this machine.
+
+    Absent is allowed on purpose: curl, native clients and plain navigations send
+    no Origin. Only a PRESENT Origin has to be loopback.
+
+    Parses rather than string-matches: `endswith("localhost")` would accept
+    `http://evil-localhost`, and `"127.0.0.1" in origin` would accept
+    `http://127.0.0.1.evil.com`. Both are the usual way this check is written wrong.
+    """
+    if not origin:
+        return True
+    if origin == "null":            # sandboxed iframe / file:// — never trusted
+        return False
+    try:
+        host = urlparse(origin).hostname
+    except ValueError:
+        return False
+    if not host:
+        return False
+    return host.lower() in _LOCAL_HOSTS
+
+
+def _same_remote_origin(origin, host):
+    """On the remote listener the page is served from https://<lan-ip>:<port>, so
+    a legitimate Origin is exactly that: https plus the Host the request came to."""
+    try:
+        u = urlparse(origin)
+    except ValueError:
+        return False
+    return u.scheme == "https" and bool(u.netloc) and u.netloc.lower() == (host or "").lower()
+
+
+def _reject_cross_origin(request):
+    """Return a 403 response if the request came from another site, else None."""
+    origin = request.headers.get("Origin")
+    if request.remote not in _LOOPBACK:
+        if not origin or _same_remote_origin(origin, request.host):
+            return None
+    elif _same_origin(origin):
+        return None
+    return web.json_response({"error": "cross-origin request refused"}, status=403)
+
+
+def check_auth(request):
+    """True if the request came from this machine, or from a remote peer on the
+    allowed network holding a valid login token.
+
+    The peer address is taken from the socket, never from a header, so it cannot be
+    claimed by the caller.
+    """
+    peer = request.remote
+    if peer in _LOOPBACK:
+        return True
+    return (REMOTE and _peer_allowed(peer)
+            and valid_auth_session(request.cookies.get(AUTH_COOKIE, "")))
+
+
+# Served to allowed peers WITHOUT login: Chrome fetches the manifest and icons with
+# no session cookie, so a login wall in front of them silently blocks install.
+_PUBLIC_PATHS = ("/manifest.webmanifest", "/icon-192.png", "/icon-512.png",
+                 "/icon-maskable-512.png", "/apple-touch-icon.png")
+
+# Refused to a remote peer even when logged in: these change the server itself.
+_LOCAL_ONLY_PATHS = ("/settings", "/api/update", "/api/update/check",
+                     "/api/sessions/restart-all")
+
+
+@web.middleware
+async def _remote_gate(request, handler):
+    """Every non-loopback request passes through here before any handler runs."""
+    peer = request.remote
+    if peer in _LOOPBACK:
+        return await handler(request)
+    if not REMOTE or not _peer_allowed(peer):
+        return web.Response(status=403, text="forbidden")
+    if request.path in _LOCAL_ONLY_PATHS:
+        return web.Response(status=403, text="only available on the host machine")
+    if request.path in _PUBLIC_PATHS or request.path == "/login" or check_auth(request):
+        return await handler(request)
+    if request.method != "GET" or request.path.startswith(("/api/", "/ws/")):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    return web.Response(status=302, headers={"Location": "/login"})
+
+
+_login_failures = {}  # type: Dict[str, Tuple[int, float]]  # ip -> (count, last)
 _MAX_ATTEMPTS = 5
 _LOCKOUT_SECS = 300
 
+
+def _login_page(error="", status=200):
+    body = LOGIN_HTML.replace(
+        "<!--ERROR-->", ('<div class="login-error">%s</div>' % error) if error else "")
+    return web.Response(text=body, content_type="text/html", status=status)
+
+
 async def handle_login(request):
-    if not REMOTE:
-        return web.HTTPFound("/")
-    ip = request.remote
+    if request.remote in _LOOPBACK or not REMOTE:
+        return web.Response(status=302, headers={"Location": "/"})
     if request.method == "POST":
-        import time as _time
-        now = _time.time()
-        fails = _login_failures.get(ip, (0, 0))
-        if fails[0] >= _MAX_ATTEMPTS and (now - fails[1]) < _LOCKOUT_SECS:
-            remaining = int(_LOCKOUT_SECS - (now - fails[1]))
-            return web.Response(
-                text=LOGIN_HTML.replace("<!--ERROR-->", f'<div class="login-error">Too many attempts. Try again in {remaining}s</div>'),
-                content_type="text/html", status=429)
+        bad = _reject_cross_origin(request)
+        if bad is not None:
+            return bad
+        ip = request.remote
+        now = time.time()
+        count, last = _login_failures.get(ip, (0, 0.0))
+        if count >= _MAX_ATTEMPTS and now - last < _LOCKOUT_SECS:
+            return _login_page("Too many attempts. Try again in %ds"
+                               % int(_LOCKOUT_SECS - (now - last)), status=429)
         data = await request.post()
-        user = data.get("username", "")
-        pwd = data.get("password", "")
-        if user == AUTH_USER and pwd == AUTH_PASS:
+        user = str(data.get("username", ""))
+        pwd = str(data.get("password", ""))
+        # Evaluate both, so a wrong username takes as long as a wrong password.
+        user_ok = hmac.compare_digest(user.encode(), AUTH_USER.encode())
+        pass_ok = verify_password(pwd, AUTH_PASS_HASH)
+        if user_ok and pass_ok:
             _login_failures.pop(ip, None)
-            resp = web.HTTPFound("/")
-            session_days = int(os.environ.get("WEBMUX_SESSION_DAYS", "7"))
-            resp.set_cookie("webmux_auth", "1", httponly=True, samesite="Strict",
-                            secure=True, max_age=session_days * 86400)
+            resp = web.Response(status=302, headers={"Location": "/"})
+            resp.set_cookie(AUTH_COOKIE, new_auth_session(), httponly=True, secure=True,
+                            samesite="Strict", max_age=SESSION_DAYS * 86400)
             return resp
-        _login_failures[ip] = (fails[0] + 1, now)
-        return web.Response(
-            text=LOGIN_HTML.replace("<!--ERROR-->", '<div class="login-error">Invalid username or password</div>'),
-            content_type="text/html")
-    return web.Response(text=LOGIN_HTML, content_type="text/html")
+        _login_failures[ip] = (count + 1, now)
+        return _login_page("Invalid username or password")
+    return _login_page()
 
 async def api_browse(request):
-    path = request.query.get("path", str(Path.home()))
+    """List directories, confined to DEV_ROOT.
+
+    This backs the directory picker in the New Session dialog, so DEV_ROOT is the
+    only range it ever legitimately needs. Resolve BEFORE comparing, or `../..`
+    escapes.
+    """
+    if not check_auth(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    root = DEV_ROOT.resolve()
+    raw = request.query.get("path", "") or str(root)
     try:
-        p = Path(path)
-        dirs = sorted([d.name for d in p.iterdir() if d.is_dir() and not d.name.startswith(".")])
-        return web.json_response({"path": str(p), "parent": str(p.parent), "dirs": dirs})
+        p = Path(raw).resolve()
+    except (OSError, ValueError):
+        p = root
+    try:
+        p.relative_to(root)
+    except ValueError:
+        p = root
+    try:
+        dirs = sorted([d.name for d in p.iterdir()
+                       if d.is_dir() and not d.name.startswith(".")])
     except (OSError, PermissionError):
-        return web.json_response({"path": path, "parent": str(Path(path).parent), "dirs": []})
+        dirs = []
+    # Never advertise a parent above the root.
+    parent = p.parent if p != root else root
+    try:
+        parent.relative_to(root)
+    except ValueError:
+        parent = root
+    return web.json_response({"path": str(p), "parent": str(parent), "dirs": dirs})
+
+async def handle_mobile_debug(request):
+    """Live device readout, for diagnosing phone behaviour on a REAL phone.
+
+    Emulated phones (Playwright/DevTools) get the on-screen keyboard, viewport
+    resize timing and dynamic browser chrome wrong, so fixes that measure clean
+    in emulation can still be broken on device. Open this on the actual phone and
+    the numbers that matter are on screen.
+    """
+    if not check_auth(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    return web.Response(text=MOBILE_DEBUG_HTML, content_type="text/html")
+
 
 GROUPS_FILE = CONFIG_DIR / "groups.json"
 
@@ -883,6 +1940,11 @@ async def api_groups(request):
     if not check_auth(request):
         return web.json_response({"error": "unauthorized"}, status=401)
     if request.method == "POST":
+        # Writes GROUPS_FILE. Cosmetic damage only, but it is still a state change
+        # driven from a request, so it gets the same guard as the others.
+        bad = _reject_cross_origin(request)
+        if bad is not None:
+            return bad
         try:
             data = await request.json()
         except json.JSONDecodeError:
@@ -898,36 +1960,127 @@ async def api_groups(request):
             pass
     return web.json_response({"categories": [], "assign": {}})
 
+
+_MANIFEST = {
+    "name": "webmux", "short_name": "webmux", "description": "tmux in the browser",
+    "start_url": "/", "scope": "/", "display": "standalone",
+    "background_color": "#09090b", "theme_color": "#09090b",
+    "icons": [
+        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+        {"src": "/icon-maskable-512.png", "sizes": "512x512", "type": "image/png",
+         "purpose": "maskable"},
+    ],
+}
+
+
+async def handle_manifest(request):
+    return web.Response(text=json.dumps(_MANIFEST), content_type="application/manifest+json")
+
+
+async def handle_icon(request):
+    data = _ICONS.get(request.path.lstrip("/"))
+    if data is None:
+        return web.Response(status=404)
+    return web.Response(body=base64.b64decode(data), content_type="image/png",
+                        headers={"Cache-Control": "max-age=86400"})
+
+
+async def handle_ca_cert(request):
+    """The local CA's CERTIFICATE, for installing on a phone. Never the key."""
+    crt = CA_DIR / "ca.crt"
+    if not crt.exists():
+        return web.Response(status=404, text="no local CA yet")
+    return web.Response(body=crt.read_bytes(), content_type="application/x-x509-ca-cert",
+                        headers={"Content-Disposition": 'attachment; filename="webmux-ca.crt"'})
+
+
 def _validate_pem(raw, kind):
-    """Sanity-check an uploaded cert/key BEFORE it replaces the live one — a
-    broken cert makes the HTTPS listener fail to bind on restart and locks out
-    remote access with no easy recovery. Returns (ok, error_message)."""
+    """Sanity-check an uploaded cert/key BEFORE it replaces the live one. A broken
+    cert makes the HTTPS listener fail to bind on restart. Returns (ok, error)."""
     text = raw.decode("utf-8", "replace")
     marker = "BEGIN CERTIFICATE" if kind == "cert" else "PRIVATE KEY"
     if marker not in text:
         return False, ("not a PEM certificate" if kind == "cert" else "not a PEM private key")
+    args = ["openssl", "x509", "-noout"] if kind == "cert" else ["openssl", "pkey", "-noout"]
     try:
-        args = ["openssl", "x509", "-noout"] if kind == "cert" else ["openssl", "pkey", "-noout"]
         r = subprocess.run(args, input=raw, capture_output=True, timeout=5)
-    except (FileNotFoundError, subprocess.SubprocessError):
-        return True, ""  # openssl unavailable — header check already passed, don't block
+    except (OSError, subprocess.SubprocessError):
+        return True, ""
     if r.returncode != 0:
         return False, ("invalid or corrupt certificate" if kind == "cert"
                        else "invalid or corrupt private key")
     return True, ""
 
+
+def _cert_key_match(cert_raw, key_raw):
+    """A mismatched pair passes both individual checks but fails to bind, so
+    compare the public key each carries. Returns (ok, error)."""
+    def pub(args, data):
+        try:
+            r = subprocess.run(args, input=data, capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+    cert_pub = pub(["openssl", "x509", "-noout", "-pubkey"], cert_raw)
+    key_pub = pub(["openssl", "pkey", "-pubout"], key_raw)
+    if cert_pub is None or key_pub is None:
+        return True, ""
+    if cert_pub != key_pub:
+        return False, "the private key does not match the certificate"
+    return True, ""
+
+
+def _remote_settings_errors(data, lines):
+    """Validate the Remote section of a Settings POST. Returns a list of errors."""
+    errors = []
+    enabling = str(data.get("WEBMUX_REMOTE", "")).strip() in ("1", "on", "true", "yes")
+    allow = str(data.get("WEBMUX_REMOTE_ALLOW", "")).strip()
+    if allow and _allowed_network(allow) is None:
+        errors.append("allowed network must be a private IPv4 range such as 192.168.1.0/24")
+    vpn = str(data.get("WEBMUX_REMOTE_VPN", "")).strip()
+    if vpn and _allowed_network(vpn) is None:
+        errors.append("VPN clients must be a private IPv4 range such as 10.10.10.0/24")
+    port = str(data.get("WEBMUX_REMOTE_PORT", "")).strip()
+    if port:
+        try:
+            p = int(port)
+            if not 1024 <= p <= 65535 or p == PORT:
+                errors.append("remote port must be 1024-65535 and differ from the main port")
+        except ValueError:
+            errors.append("remote port must be a number")
+    if enabling:
+        has_hash = any(l.startswith("WEBMUX_PASS_HASH=") for l in lines)
+        if not has_hash and not str(data.get("WEBMUX_PASS", "")):
+            errors.append("set a password before enabling remote access")
+        if not allow:
+            errors.append("set the allowed network before enabling remote access")
+    return errors
+
+
 async def handle_settings(request):
+    bad = _reject_cross_origin(request)
+    if bad is not None:
+        return bad
+    # This handler rewrites the config and then exits so the service manager
+    # respawns with it, so it needs both guards. The Origin check above stops
+    # browsers but not curl (an absent Origin is allowed by design), which is why
+    # the peer check is here as well.
+    if not check_auth(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
     if request.method == "POST":
         data = await request.post()
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         env_file = CONFIG_DIR / "env"
         lines = env_file.read_text().splitlines() if env_file.exists() else []
-        for key in ("WEBMUX_PORT", "WEBMUX_DEV_ROOT", "WEBMUX_REMOTE", "WEBMUX_REMOTE_PORT",
-                     "WEBMUX_USER", "WEBMUX_PASS", "WEBMUX_SESSION_DAYS", "WEBMUX_CMD"):
+        errors = _remote_settings_errors(data, lines)
+        for key in ("WEBMUX_PORT", "WEBMUX_DEV_ROOT", "WEBMUX_CMD", "WEBMUX_RESTORE",
+                    "WEBMUX_REMOTE", "WEBMUX_REMOTE_PORT", "WEBMUX_REMOTE_ALLOW",
+                    "WEBMUX_REMOTE_VPN",
+                    "WEBMUX_USER", "WEBMUX_SESSION_DAYS"):
             val = data.get(key, "")
             val = val.strip() if hasattr(val, "strip") else ""
-            if key == "WEBMUX_PASS" and not val:
-                continue
             if key in ("WEBMUX_PORT", "WEBMUX_REMOTE_PORT", "WEBMUX_SESSION_DAYS"):
                 try:
                     int(val or "0")
@@ -936,33 +2089,55 @@ async def handle_settings(request):
             lines = [l for l in lines if not l.startswith(f"{key}=")]
             if val:
                 lines.append(f"{key}={val}")
-        cert_errors = []
-        for file_key, env_key, kind in [("cert_file", "WEBMUX_CERT", "cert"),
-                                         ("key_file", "WEBMUX_KEY", "key")]:
+        # The password is stored ONLY as a hash, and any WEBMUX_PASS line is removed
+        # on save. A new password logs every remote device out.
+        new_pass = data.get("WEBMUX_PASS", "")
+        new_pass = new_pass if isinstance(new_pass, str) else ""
+        lines = [l for l in lines if not l.startswith("WEBMUX_PASS=")]
+        password_changed = False
+        if new_pass:
+            lines = [l for l in lines if not l.startswith("WEBMUX_PASS_HASH=")]
+            lines.append("WEBMUX_PASS_HASH=" + hash_password(new_pass))
+            password_changed = True
+        # Certificate and key: validate both, write both or neither.
+        pending = {}
+        for file_key, env_key, kind in (("cert_file", "WEBMUX_CERT", "cert"),
+                                        ("key_file", "WEBMUX_KEY", "key")):
             upload = data.get(file_key)
-            if upload and hasattr(upload, "file") and upload.filename:
-                raw = upload.file.read()
-                ok, err = _validate_pem(raw, kind)
-                if not ok:
-                    # Reject a bad upload outright — writing it would break the
-                    # HTTPS listener on restart and lock out remote access.
-                    cert_errors.append(f"{upload.filename}: {err}")
-                    continue
-                dest = CONFIG_DIR / upload.filename
-                dest.write_bytes(raw)
-                if kind == "key":
-                    try: dest.chmod(0o600)
-                    except OSError: pass
-                lines = [l for l in lines if not l.startswith(f"{env_key}=")]
-                lines.append(f"{env_key}={dest}")
-        if cert_errors:
-            # Don't touch env or restart — surface the error and keep serving.
-            def _esc(s): return s.replace("&", "&amp;").replace("<", "&lt;").replace('"', "&quot;")
+            if upload is None or not hasattr(upload, "file"):
+                continue
+            raw = upload.file.read()
+            if not raw:
+                continue
+            ok, err = _validate_pem(raw, kind)
+            if not ok:
+                errors.append("%s: %s" % (upload.filename or kind, err))
+                continue
+            pending[kind] = (env_key, raw)
+        if len(pending) == 1:
+            errors.append("upload the certificate and its private key together")
+        elif len(pending) == 2:
+            ok, err = _cert_key_match(pending["cert"][1], pending["key"][1])
+            if not ok:
+                errors.append(err)
+        if errors:
+            def _esc(t):
+                return t.replace("&", "&amp;").replace("<", "&lt;").replace('"', "&quot;")
             err_html = ('<div class="settings-msg" style="background:rgba(224,85,85,0.12);'
-                        'color:#e05555">Not saved — ' + "; ".join(_esc(e) for e in cert_errors)
+                        'color:#e05555">Not saved: ' + "; ".join(_esc(e) for e in errors)
                         + '</div>')
             return web.Response(text=_settings_html(err_html), content_type="text/html")
+        for kind, (env_key, raw) in pending.items():
+            dest = CONFIG_DIR / ("cert.pem" if kind == "cert" else "key.pem")
+            dest.write_bytes(raw)
+            if kind == "key":
+                dest.chmod(0o600)
+            lines = [l for l in lines if not l.startswith(f"{env_key}=")]
+            lines.append(f"{env_key}={dest}")
+        if password_changed:
+            revoke_all_auth_sessions()
         env_file.write_text("\n".join(lines) + "\n")
+        env_file.chmod(0o600)
         import threading
         def _delayed_restart():
             import time; time.sleep(1)
@@ -973,15 +2148,26 @@ async def handle_settings(request):
                 subprocess.Popen(["open", app])
             os._exit(0)
         threading.Thread(target=_delayed_restart, daemon=True).start()
-        # The server exits and launchd/app relaunches it; the page that POSTed is
-        # now talking to a dead process, so poll until the new one answers and then
-        # reload — otherwise it hangs on "Restarting..." forever.
-        restart_msg = ('<div class="settings-msg">Saved. Restarting…</div>'
+        # The server exits and launchd/app relaunches it, so the page that POSTed is
+        # now talking to a dead process. Wait for a DIFFERENT pid, not merely for the
+        # port to answer: the exit is one second away, so an immediate poll is served
+        # by the process on its way out. `_delayed_restart` sleeps 1s, this waits
+        # 1.5s before the first poll and then watches the pid.
+        _pid = os.getpid()
+        restart_msg = ('<div class="settings-msg">Saved. Restarting\u2026</div>'
                        '<script>(function(){'
-                       'function ping(){fetch(location.origin+"/settings",{cache:"no-store"})'
-                       '.then(function(r){if(r.ok){location.href=location.origin;}else{setTimeout(ping,1000);}})'
-                       '.catch(function(){setTimeout(ping,1000);});}'
-                       'setTimeout(ping,2000);})();</script>')
+                       'var was=%d,end=Date.now()+60000;'
+                       'function poll(){'
+                       'if(Date.now()>end){'
+                       'document.querySelector(".settings-msg").innerHTML='
+                       '\'Saved. Restarted \\u2014 <a href="/">reload</a>\';return;}'
+                       'fetch("/api/update/check",{cache:"no-store"})'
+                       '.then(function(r){return r.json();})'
+                       '.then(function(d){'
+                       'if(d&&d.pid&&d.pid!==was){location.href=location.origin;return;}'
+                       'setTimeout(poll,500);})'
+                       '.catch(function(){setTimeout(poll,500);});}'
+                       'setTimeout(poll,1500);})();</script>' % _pid)
         return web.Response(text=_settings_html(restart_msg),
                             content_type="text/html")
     return web.Response(text=_settings_html(), content_type="text/html")
@@ -997,17 +2183,31 @@ async def serve_html(request):
 def _settings_html(msg=""):
     cfg = _read_config()
     esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;").replace('"', "&quot;")
-    c_remote = cfg.get("WEBMUX_REMOTE", "0").lower() in ("1", "true", "yes")
-    toggle_cls = "settings-toggle on" if c_remote else "settings-toggle"
-    toggle_val = "1" if c_remote else "0"
     c_port = cfg.get("WEBMUX_PORT", str(PORT))
     c_cmd = cfg.get("WEBMUX_CMD", CLAUDE_CMD)
-    c_remote_port = cfg.get("WEBMUX_REMOTE_PORT", str(REMOTE_PORT))
-    c_user = cfg.get("WEBMUX_USER", AUTH_USER or "admin")
-    c_days = cfg.get("WEBMUX_SESSION_DAYS", "7")
+    c_restore = cfg.get("WEBMUX_RESTORE", "on").lower() not in ("0", "off", "false", "no")
+    restore_cls = "settings-toggle on" if c_restore else "settings-toggle"
+    restore_val = "on" if c_restore else "off"
     c_dev_root = cfg.get("WEBMUX_DEV_ROOT", str(DEV_ROOT))
-    c_cert = cfg.get("WEBMUX_CERT", "")
-    c_key = cfg.get("WEBMUX_KEY", "")
+    c_remote = cfg.get("WEBMUX_REMOTE", "").lower() in ("1", "true", "yes", "on")
+    remote_cls = "settings-toggle on" if c_remote else "settings-toggle"
+    remote_val = "1" if c_remote else "0"
+    c_remote_port = cfg.get("WEBMUX_REMOTE_PORT", str(REMOTE_PORT))
+    c_allow = cfg.get("WEBMUX_REMOTE_ALLOW", "") or suggested_allow_network()
+    c_vpn = cfg.get("WEBMUX_REMOTE_VPN", "")
+    c_user = cfg.get("WEBMUX_USER", AUTH_USER)
+    c_days = cfg.get("WEBMUX_SESSION_DAYS", str(SESSION_DAYS))
+    pass_hint = "leave empty to keep current" if cfg.get("WEBMUX_PASS_HASH") else "required"
+    c_cert = os.path.basename(cfg.get("WEBMUX_CERT", "")) or "self-signed"
+    c_key = os.path.basename(cfg.get("WEBMUX_KEY", "")) or "self-signed"
+    if not REMOTE:
+        remote_status = "off"
+    elif remote_problems():
+        remote_status = "on, not started: " + "; ".join(remote_problems())
+    else:
+        addrs = remote_bind_addresses()
+        remote_status = (", ".join("https://%s:%d" % (a, REMOTE_PORT) for a in addrs)
+                         if addrs else "on, but this machine is not on the allowed network")
     return """<!DOCTYPE html>
 <html><head>
 <meta charset="utf-8">
@@ -1052,6 +2252,29 @@ def _settings_html(msg=""):
   .settings-msg { background: rgba(94,194,105,0.12); color: #5ec269;
     padding: 10px; border-radius: 8px; font-size: 13px; margin-bottom: 16px; text-align: center; }
   .settings-hint { font-size: 11px; color: #55556a; margin-top: 2px; }
+  /* Secondary action. Amber ghost rather than a second filled button, so it reads
+     as subordinate to the full-width Save above it and does not compete for the eye. */
+  .settings-btn-sm { padding: 6px 14px; background: transparent; color: #e8a849;
+    border: 1px solid rgba(232,168,73,0.45); border-radius: 8px;
+    font-family: 'Outfit', sans-serif; font-size: 12px; font-weight: 500;
+    cursor: pointer; flex-shrink: 0; white-space: nowrap;
+    transition: background 0.15s, border-color 0.15s; }
+  .settings-btn-sm:hover { background: rgba(232,168,73,0.10); border-color: #e8a849; }
+  .settings-btn-sm:disabled { opacity: 0.45; cursor: default; background: transparent; }
+  /* Two-line status: version on top, state below. A single wrapping string pushed the
+     button out of alignment as soon as it exceeded the row. */
+  .settings-status { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .settings-status-main { font-family: 'JetBrains Mono', monospace; font-size: 13px;
+    color: #e4e4ed; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .settings-status-sub { font-size: 11px; color: #686880; }
+  .settings-status-sub.warn { color: #e8a849; }
+  .settings-status-sub.err { color: #e05555; }
+  .settings-status-sub.ok { color: #5ec269; }
+  .settings-file-btn { padding: 4px 10px; border-radius: 6px; cursor: pointer;
+    background: #14141a; border: 1px solid #1e1e28; color: #9999b0;
+    font-size: 12px; flex-shrink: 0; }
+  .settings-file-btn:hover { border-color: #e8a849; color: #e8a849; }
+  .settings-file-name { color: #5ec269 !important; }
 </style>
 </head>
 <body>
@@ -1078,52 +2301,182 @@ def _settings_html(msg=""):
     <span class="settings-label">Start Command</span>
     <input class="settings-input" name="WEBMUX_CMD" value="%s" placeholder="claude --continue ...">
   </div>
+  <div class="settings-row">
+    <span class="settings-label">Restore on Boot</span>
+    <input type="hidden" name="WEBMUX_RESTORE" value="%s">
+    <button type="button" class="%s"
+      onclick="var v=this.classList.toggle('on'); this.previousElementSibling.value=v?'on':'off'"></button>
+    <span class="settings-suffix">bring sessions back after a reboot</span>
+  </div>
   <div class="settings-section">Remote Access</div>
   <div class="settings-row">
     <span class="settings-label">Enable</span>
     <input type="hidden" name="WEBMUX_REMOTE" value="%s">
     <button type="button" class="%s"
       onclick="var v=this.classList.toggle('on'); this.previousElementSibling.value=v?'1':'0'"></button>
+    <span class="settings-suffix">%s</span>
   </div>
   <div class="settings-row">
     <span class="settings-label">Remote Port</span>
     <input class="settings-input short" name="WEBMUX_REMOTE_PORT" value="%s" placeholder="3034">
   </div>
   <div class="settings-row">
+    <span class="settings-label">Allowed Network</span>
+    <input class="settings-input" name="WEBMUX_REMOTE_ALLOW" value="%s" placeholder="192.168.1.0/24">
+  </div>
+  <div class="settings-row">
+    <span class="settings-label">VPN Clients</span>
+    <input class="settings-input" name="WEBMUX_REMOTE_VPN" value="%s" placeholder="optional, e.g. 10.10.10.0/24">
+  </div>
+  <div class="settings-row">
     <span class="settings-label">Username</span>
-    <input class="settings-input" name="WEBMUX_USER" value="%s" placeholder="admin">
+    <input class="settings-input" name="WEBMUX_USER" value="%s" placeholder="admin" autocomplete="username">
   </div>
   <div class="settings-row">
     <span class="settings-label">Password</span>
-    <input class="settings-input" type="password" name="WEBMUX_PASS" placeholder="leave empty to keep current">
+    <input class="settings-input" type="password" name="WEBMUX_PASS" placeholder="%s" autocomplete="new-password">
   </div>
   <div class="settings-row">
     <span class="settings-label">Login Expires</span>
     <input class="settings-input short" name="WEBMUX_SESSION_DAYS" value="%s" placeholder="7">
     <span class="settings-suffix">days</span>
   </div>
-  <div class="settings-section">SSL Certificate</div>
   <div class="settings-row">
     <span class="settings-label">Certificate</span>
-    <span style="flex:1;font-size:13px;color:#9999b0">%s</span>
-    <label style="padding:4px 10px;border-radius:6px;cursor:pointer;background:#14141a;border:1px solid #1e1e28;color:#9999b0;font-size:12px">
-      Replace <input type="file" name="cert_file" accept=".pem,.crt" style="display:none"
-        onchange="this.parentElement.textContent=this.files[0].name">
+    <span style="flex:1;font-size:13px;color:#9999b0" id="cert-name">%s</span>
+    <label class="settings-file-btn">
+      <span>Replace</span>
+      <!-- The filename goes into a SIBLING span. Setting textContent on the label
+           would delete this input and the upload would silently never happen. -->
+      <input type="file" name="cert_file" accept=".pem,.crt,.cer,.txt" style="display:none"
+        onchange="pickedFile(this, 'cert-name')">
     </label>
   </div>
   <div class="settings-row">
     <span class="settings-label">Private Key</span>
-    <span style="flex:1;font-size:13px;color:#9999b0">%s</span>
-    <label style="padding:4px 10px;border-radius:6px;cursor:pointer;background:#14141a;border:1px solid #1e1e28;color:#9999b0;font-size:12px">
-      Replace <input type="file" name="key_file" accept=".pem,.key" style="display:none"
-        onchange="this.parentElement.textContent=this.files[0].name">
+    <span style="flex:1;font-size:13px;color:#9999b0" id="key-name">%s</span>
+    <label class="settings-file-btn">
+      <span>Replace</span>
+      <input type="file" name="key_file" accept=".pem,.key,.txt" style="display:none"
+        onchange="pickedFile(this, 'key-name')">
     </label>
   </div>
-  <div class="settings-hint">Leave as-is unless replacing certificates.</div>
+  <div class="settings-hint">Only devices on the allowed network or the VPN client range
+  can connect, and only after signing in. Settings and updates stay on this machine.</div>
   <button class="settings-btn" type="submit">Save</button>
   </form>
+
+  <div class="settings-section">Updates</div>
+  <div class="settings-row">
+    <span class="settings-label">Version</span>
+    <span class="settings-status">
+      <span class="settings-status-main" id="upd-main">\u2026</span>
+      <span class="settings-status-sub" id="upd-sub">checking for updates</span>
+    </span>
+    <button type="button" id="upd-btn" class="settings-btn-sm" onclick="doUpdate()"
+            style="display:none">Update</button>
+  </div>
+  <div class="settings-hint" id="upd-hint">Pulls, runs the tests, and restarts only if
+  they pass \u2014 a failing pull is rolled back, not deployed.</div>
+  <script>
+  function updSet(main, sub, cls, showBtn) {
+    document.getElementById('upd-main').textContent = main;
+    var e = document.getElementById('upd-sub');
+    e.textContent = sub;
+    e.className = 'settings-status-sub' + (cls ? ' ' + cls : '');
+    document.getElementById('upd-btn').style.display = showBtn ? '' : 'none';
+  }
+  // Which process answered the last check. Captured so that after a restart the
+  // page can wait for a DIFFERENT process rather than for any 200 at all.
+  var updPid = null;
+  function updCheck() {
+    fetch('/api/update/check', {cache: 'no-store'})
+      .then(function(r) { return r.json(); })
+      .then(function(d) {
+        if (d.pid) { updPid = d.pid; }
+        if (!d.ok) { updSet('\u2014', d.error || 'check failed', 'err', false); return; }
+        var at = 'v' + d.version + '  \u00b7  ' + d.current;
+        if (d.dirty) { updSet(at, 'local changes \u2014 update blocked', 'warn', false); return; }
+        if (d.behind > 0) {
+          updSet(at, d.behind + ' commit' + (d.behind > 1 ? 's' : '') + ' behind \u2192 ' +
+                 d.latest, 'warn', true);
+        } else { updSet(at, 'up to date', 'ok', false); }
+      })
+      .catch(function() { updSet('\u2014', 'check failed \u2014 is the network up?', 'err', false); });
+  }
+  // Wait for the replacement process, then reload.
+  //
+  // The signal is the pid changing, not the port answering. `was` is whatever pid
+  // last identified itself; if we never learned one, fall back to requiring two
+  // consecutive successes after a gap, which at least clears the 1s exit window.
+  //
+  // Bounded: after ~60s, stop polling and offer a manual reload rather than
+  // spinning forever with a status line that says "restarting" and never changes.
+  function waitForRestart(label) {
+    var was = updPid;
+    var deadline = Date.now() + 60000;
+    function done() { location.reload(); }
+    function giveUp() {
+      updSet(label || '\u2014', 'restarted \u2014 reload to see it', 'warn', false);
+      var h = document.getElementById('upd-hint');
+      h.innerHTML = 'Still waiting for the service to come back. ' +
+                    '<a href="#" onclick="location.reload();return false">Reload</a>';
+    }
+    function poll() {
+      if (Date.now() > deadline) { giveUp(); return; }
+      fetch('/api/update/check', {cache: 'no-store'})
+        .then(function(r) { return r.json(); })
+        .then(function(d) {
+          // A different pid means the new process is serving. Same pid means the old
+          // one has not exited yet, so keep waiting instead of reloading into it.
+          if (d && d.pid && was && d.pid !== was) { done(); return; }
+          if (d && d.pid && !was) { was = d.pid; }
+          setTimeout(poll, 500);
+        })
+        .catch(function() { setTimeout(poll, 500); });   // down = mid-restart
+    }
+    // Do not poll immediately: _schedule_restart() has not exited yet, so the first
+    // answer would come from the process on its way out.
+    setTimeout(poll, 1500);
+  }
+  function doUpdate() {
+    var b = document.getElementById('upd-btn');
+    b.disabled = true;
+    document.getElementById('upd-sub').textContent = 'updating\u2026';
+    document.getElementById('upd-sub').className = 'settings-status-sub';
+    fetch('/api/update', {method: 'POST', headers: {'Content-Type': 'application/json'}})
+      .then(function(r) { return r.json().then(function(d) { return {s: r.status, d: d}; }); })
+      .then(function(x) {
+        b.disabled = false;
+        if (!x.d.ok) {
+          updSet(document.getElementById('upd-main').textContent,
+                 x.d.error || 'update failed', 'err', false);
+          if (x.d.detail) { document.getElementById('upd-hint').textContent = x.d.detail; }
+          return;
+        }
+        if (!x.d.updated) { updCheck(); return; }
+        // The process is about to exit and be restarted on the new code, so this
+        // page is talking to a corpse. Wait for the REPLACEMENT, identified by a
+        // DIFFERENT pid. Polling for a 200 does not work: _schedule_restart()
+        // sleeps before exiting, so the first poll is answered by the process that
+        // is about to die, `r.ok` is true immediately, and the reload lands
+        // mid-exit. That is why this used to need a manual refresh.
+        updSet(x.d.from + ' \u2192 ' + x.d.to, 'restarting\u2026', 'ok', false);
+        waitForRestart(x.d.from + ' \u2192 ' + x.d.to);
+      })
+      .catch(function() { b.disabled = false; updSet('\u2014', 'update failed', 'err', false); });
+  }
+  updCheck();
+  </script>
 </div>
 <script>
+function pickedFile(input, labelId) {
+  var el = document.getElementById(labelId);
+  if (el && input.files && input.files.length) {
+    el.textContent = input.files[0].name;
+    el.classList.add('settings-file-name');
+  }
+}
 function browseDir() {
   var current = document.getElementById('dev-root').value || '/';
   loadDir(current);
@@ -1161,74 +2514,227 @@ function loadDir(path) {
 }
 </script>
 </body></html>""" % (
-        msg, c_port, esc(c_dev_root), esc(c_cmd), toggle_val, toggle_cls,
-        c_remote_port, esc(c_user), c_days,
-        esc(os.path.basename(c_cert) or "self-signed"),
-        esc(os.path.basename(c_key) or "self-signed"),
+        msg, c_port, esc(c_dev_root), esc(c_cmd), restore_val, restore_cls,
+        remote_val, remote_cls, esc(remote_status), esc(c_remote_port), esc(c_allow),
+        esc(c_vpn),
+        esc(c_user), pass_hint, esc(c_days), esc(c_cert), esc(c_key),
     )
+
+# App icons: an amber W on dark, drawn programmatically. base64 PNG.
+_ICONS = {
+    "icon-192.png": """
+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
+""",
+    "icon-512.png": """
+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
+""",
+    "icon-maskable-512.png": """
+iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAYAAAD0eNT6AAAPDklEQVR42u3dPY5c1RaAUc/AARERJBYBUUeOEJKJiAk8AedE
+ngLyDEgdMgSGwTCYRaPdkqVWU2V3uercs39WsCI/Pb13u6rud/a5Py9evvzmHgCY5YWDAAACAAAQAACAAAAABAAAIAAAAAEA
+AAgAAEAAAAACAAAQAACAAAAABAAAIAAAAAEAAAgAAEAAAAACAAAEAAAgAAAAAQAACAAAQAAAAAIAABAAAIAAAAAEAAAgAAAA
+AQAACAAAQAAAAAIAABAAAIAAAAAEAAAIAABAAAAAAgAAEAAAgAAAAAQAACAAAAABAAAIAABAAAAAAgAAEAAAgAAAAAQAACAA
+AAABAAAIAAAQAACAAAAABAAAIAAAAAEAAAgAAEAAAAACAAAQAACAAAAABAAAIAAAAAEAAAgAAEAAAAACAAAQAAAgABwIABAA
+AIAAAAAEAAAgAAAAAQAACAAAQAAAAAIAABAAAIAAAAAEAAAgAAAAAQAACAAAQAAAAAIAAASAgwAAAgAAEAAAgAAAAAQAACAA
+AAABAAAIAABAAAAAAgAAEAAAgAAAAAQAACAAAAABAAAIAABAAAAAAgAABAAAIAAAAAEAAAgAAEAAAAACAAAQAACAAAAABAAA
+IAAAAAEAAAgAAEAAAAACAAAQAACAAAAABAAACAAAQAAAAAIAABAAAIAAAAAEAAAgAAAAAQAACAAAQAAAAAIAABAAAIAAAAAE
+AAAgAAAAAQAACAAAEAAAgAAAAAQAACAAAAABAAAIAABAAAAAAgAAEAAAgAAAAAQAACAAAAABAAAIAABAAAAAAgAAEAAAIAAc
+CAAQAACAAAAABAAAIAAAAAEAAAgAAEAAAAACAAAQAACAAAAABAAAIAAo6Ifvv73//bcf7z++f33/71+//s8/f/7y8G9v37xy
+vGglPtPx2Y7P+KnPfvxbfDfiO+J4IQBo4+e77+7//uOnkz9858QP5Yd3d44fpcVn+NxJ/5z4rsR3xvFDAFD+B/CSH79TIWAi
+QMUV/6Un/qcEMAKAsuP+a38A/RgyMXqfBrBtAQQAY0/+j/dJHV8yO3d9iwhAAODkf6W4UMpxJqP4bK763IsABAAjV0BPuUCK
+jBe6rv7cm4AhAEh94dPqH8FPqyHHm0xWTr0ec0EsAoDRP4K2Apgy+he/CACMQE/cK+24k8Glz7iwBYYAwN7/lVwURYaLXo/+
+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
+rPUfBvR2D7ebNL8AAAAASUVORK5CYII=
+""",
+    "apple-touch-icon.png": """
+iVBORw0KGgoAAAANSUhEUgAAALQAAAC0CAYAAAA9zQYyAAAEfUlEQVR42u3dP24TQRiGcd8gBRUVNBEFVSoqhAQVNQUXoKfi
+Cogb0FJyBI7BMbiFYSJZsiLszJ9v1sl8v+IRIkKyvfPsu69nvw27q6sne2AVdg4CCA0QGiA0QGgQGiA0QGiA0AChQWiA0ACh
+AUIDhAahAUIDhAYIDRAahAYIDRAaIDRAaBAaIDRAaIDQAKFBaIDQAKEBQgOEBqEBQgOEBggNQjsQIDRAaIDQAKFBaIDQAKEB
+QgOEBqEBQgOEBggNEBqEBggNEBogNJBH6BfPn+6/fbrZ//7+bv/n5/vbP8vfy8+zLXC2Y7FbcQEPi3eX8vOPb6/TyFw+67lj
+saLUywl9agFXX8iWE/v4WBD6AfP5w8uzC3ig/LvVhc56LJYS+seXV1WL+Ovr6+WFLp+x5liUY0boRy50YeXaUT5b7XEg9CJC
+r1w7ausGoR/Bt/rahVy5dtTWjcJquz7L7XLULuSqtaOlbhTscixUO1bck265Sq1WN5YUOnN/9D1i0TuFmS+52SvXzpeia1+K
+Ca12qBuEVjvUDUKrHeoGof9RZn5rF7j825nv5c3Ns1uyfF5CT5KodoFnjFEeBuv/J9OMy/19o6LHzD65CH2h2ehZi3zfLHL0
+TPalT15CL147al5369fLUDeWF/oSydWywxKV0upGoqe+W7ayIhZ767RsOWlXvDOaTugtbza07n9HpHT22ZV0Qm+5P9uSzlEp
+nXn2Oe0vmtkiMXvSeevX9Itm1I6p6Tya0upGUqFn146RdB5JaXUjqdCza8dIOvemtLqRXOhZaRaRzj0nkmGk5ELP6psR6dyT
+0mafkws94xIdmc6tKW32ObnQM2pHZDq3pLS6Qejw2jEjnWsTVd0gdHjtmJHOtSmtbhC6azLtVO1oPTHKZb+l7pwTsaVurD77
+TOigabjWdD48ghWR0mafCR06I92Tzj1fSk+ltNlnQodK0ZPOvbPLdxPWo1aEDr1sj6RzREqrG4QOrR0j6RyR0uoGocO2viLS
+eSSlDSMROvTmREQ6j6S02WdCh94+jkrn3pQ2+0zo0NoR/fR4a0qrG4QOrR0zhoFaU1rdIHRY7ZixuzAjpTPXjfRCR9eOnlHN
+6JTOvp7phY4UqmfvNzKls80+E3pwRnqWTFEnVbbZZ0JPHNQfuTMXldLZZp8JPSkhIy71D+E9EFrtCJubGE1pdYPQITJFJuNI
+SmcdRiJ0wIz0LJF6T6yss8+EDn7odUZv7UnprLPPhA5OxxmX+YfyPgidrHbM3FVoSWl1g9AhtWNmKraktLpB6GGRttjzrU1p
+dYPQwyJtIVHNyeVmCqGrboWf69JbjmeeG2+N/t9oCZ3g7uFxWpfB+Utc3strHj+IUN6Tu4KEBqEBQgOEBggNEBqEBggNEBog
+NEBoEBogNEBogNAAoUFogNAAoQFCg9AOAggNEBogNEBoEBogNEBogNAAoUFogNAAoQFCA4QGoQFCA4QGCA0QGoQGCA0QGiA0
+QGgQGiA0QGiA0AChQWiA0AChAUIDhAahAUIDhAYIjdT8BboM9G0P/qrlAAAAAElFTkSuQmCC
+""",
+}
+
 
 LOGIN_HTML = r"""<!DOCTYPE html>
 <html><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>webmux — login</title>
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%230f0f13'/><text x='16' y='22' text-anchor='middle' font-family='Helvetica,sans-serif' font-weight='700' font-size='18' fill='%23e8a849'>W</text></svg>">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;600&display=swap" rel="stylesheet">
+<title>webmux — sign in</title>
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
-  body {
-    font-family: 'Outfit', sans-serif;
-    background: #09090b;
-    color: #e4e4ed;
-    height: 100vh;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    -webkit-font-smoothing: antialiased;
-  }
-  .login-card {
-    width: 320px;
-    background: #0f0f13;
-    border: 1px solid #1e1e28;
-    border-radius: 16px;
-    padding: 40px 32px;
-    text-align: center;
-  }
-  .login-logo {
-    width: 56px; height: 56px; border-radius: 14px;
-    background: #0f0f13;
-    border: 1px solid #2a2a38;
-    display: inline-flex; align-items: center; justify-content: center;
-    font-weight: 700; font-size: 28px; color: #e8a849;
-    font-family: Helvetica, sans-serif;
-    margin-bottom: 20px;
-  }
+  body { font-family: -apple-system, 'Outfit', sans-serif; background: #09090b;
+    color: #e4e4ed; min-height: 100vh; display: flex; align-items: center;
+    justify-content: center; -webkit-font-smoothing: antialiased; }
+  .login-card { width: 340px; max-width: 92vw; background: #0f0f13;
+    border: 1px solid #1e1e28; border-radius: 16px; padding: 36px 28px; text-align: center; }
+  .login-logo { width: 48px; height: 48px; margin: 0 auto 16px; border-radius: 12px;
+    background: #e8a849; color: #09090b; font-weight: 700; font-size: 24px;
+    display: flex; align-items: center; justify-content: center; }
   .login-title { font-size: 20px; font-weight: 600; margin-bottom: 6px; }
   .login-sub { font-size: 13px; color: #686880; margin-bottom: 24px; }
-  .login-input {
-    width: 100%; padding: 12px 16px;
-    background: #14141a; border: 1px solid #1e1e28;
-    border-radius: 10px; color: #e4e4ed;
-    font-family: 'Outfit', sans-serif; font-size: 14px;
-    outline: none; margin-bottom: 16px;
-    transition: border-color 0.15s;
-  }
+  .login-input { width: 100%; padding: 12px 14px; margin-bottom: 12px;
+    background: #14141a; border: 1px solid #1e1e28; border-radius: 10px;
+    color: #e4e4ed; font-size: 16px; outline: none; }
   .login-input:focus { border-color: #e8a849; }
   .login-input::placeholder { color: #55556a; }
-  .login-btn {
-    width: 100%; padding: 12px;
-    background: #e8a849; color: #09090b;
-    border: none; border-radius: 10px;
-    font-family: 'Outfit', sans-serif;
-    font-size: 14px; font-weight: 600;
-    cursor: pointer; transition: opacity 0.15s;
-  }
+  .login-btn { width: 100%; padding: 12px; background: #e8a849; color: #09090b;
+    border: none; border-radius: 10px; font-size: 15px; font-weight: 600; cursor: pointer; }
   .login-btn:hover { opacity: 0.85; }
-  .login-error {
-    color: #e05555; font-size: 13px;
-    margin-bottom: 12px;
-  }
+  .login-error { color: #e05555; font-size: 13px; margin-bottom: 12px; }
 </style>
 </head>
 <body>
@@ -1238,19 +2744,173 @@ LOGIN_HTML = r"""<!DOCTYPE html>
   <div class="login-sub">Sign in to continue</div>
   <!--ERROR-->
   <form method="POST" action="/login">
-    <input class="login-input" type="text" name="username" placeholder="Username" autofocus autocomplete="username">
+    <input class="login-input" type="text" name="username" placeholder="Username" autofocus autocomplete="username" autocapitalize="none">
     <input class="login-input" type="password" name="password" placeholder="Password" autocomplete="current-password">
     <button class="login-btn" type="submit">Sign in</button>
   </form>
 </div>
 </body></html>"""
 
+MOBILE_DEBUG_HTML = r"""<!DOCTYPE html>
+<html><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<title>webmux — device check</title>
+<style>
+  body { margin:0; padding:12px; background:#09090b; color:#e4e4ed;
+         font-family:-apple-system,system-ui,sans-serif; font-size:14px; }
+  h2 { font-size:15px; margin:16px 0 6px; color:#e8a849; }
+  table { width:100%; border-collapse:collapse; font-family:ui-monospace,Menlo,monospace; font-size:12px; }
+  td { padding:3px 4px; border-bottom:1px solid #1e1e28; vertical-align:top; }
+  td:first-child { color:#9999b0; width:48%; }
+  td:last-child { color:#e4e4ed; }
+  .bad { color:#e05555 !important; }
+  .good { color:#5ec269 !important; }
+  #probe { width:100%; padding:10px; margin-top:6px; font-size:16px;
+           background:#14141a; border:1px solid #2a2a38; border-radius:8px; color:#e4e4ed; }
+  #log { font-family:ui-monospace,monospace; font-size:11px; color:#9999b0;
+         background:#0f0f13; border:1px solid #1e1e28; border-radius:8px;
+         padding:8px; margin-top:6px; height:130px; overflow:auto; white-space:pre-wrap; }
+  button { padding:8px 12px; margin:4px 4px 0 0; border-radius:6px; font-size:13px;
+           background:#14141a; border:1px solid #2a2a38; color:#e4e4ed; }
+  .hint { color:#686880; font-size:11px; margin-top:4px; }
+</style>
+</head><body>
+<h2>Viewport</h2><table id="vp"></table>
+<h2>Keyboard</h2>
+<div class="hint">Tap the box: does the reported keyboard height change?</div>
+<input id="probe" placeholder="tap here, then dictate a sentence">
+<table id="kb"></table>
+<h2>Dictation</h2>
+<div class="hint">Dictate into the box above — every input event is logged, which shows whether interim results repeat.</div>
+<div id="log"></div>
+<button onclick="document.getElementById('log').textContent=''">clear</button>
+<button onclick="document.getElementById('probe').blur()">blur</button>
+<h2>Fonts / CJK</h2><table id="cjk"></table>
+<h2>Device</h2><table id="dev"></table>
+<script>
+function row(t, k, v, cls) {
+  var tr = document.createElement('tr');
+  var a = document.createElement('td'); a.textContent = k;
+  var b = document.createElement('td'); b.textContent = v; if (cls) b.className = cls;
+  tr.appendChild(a); tr.appendChild(b); t.appendChild(tr);
+}
+var maxVH = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+function paint() {
+  var vv = window.visualViewport;
+  if (vv && vv.height > maxVH) maxVH = vv.height;
+  var t = document.getElementById('vp'); t.innerHTML = '';
+  row(t, 'innerWidth x innerHeight', window.innerWidth + ' x ' + window.innerHeight);
+  row(t, 'screen', screen.width + ' x ' + screen.height);
+  row(t, 'devicePixelRatio', window.devicePixelRatio);
+  row(t, 'orientation', window.innerWidth > window.innerHeight ? 'landscape' : 'portrait');
+  if (vv) {
+    row(t, 'visualViewport', Math.round(vv.width) + ' x ' + Math.round(vv.height));
+    row(t, 'vv.offsetTop / scale', Math.round(vv.offsetTop) + ' / ' + vv.scale.toFixed(2));
+  } else { row(t, 'visualViewport', 'UNSUPPORTED', 'bad'); }
+  row(t, '100dvh resolves to', measureUnit('100dvh') + 'px');
+  row(t, '100svh / 100lvh', measureUnit('100svh') + ' / ' + measureUnit('100lvh'));
+  row(t, 'safe-area top/bottom', safeArea('top') + ' / ' + safeArea('bottom'));
+
+  var k = document.getElementById('kb'); k.innerHTML = '';
+  var kbH = vv ? Math.round(maxVH - vv.height) : 0;
+  row(k, 'max viewport height seen', Math.round(maxVH));
+  row(k, 'keyboard height (derived)', kbH, kbH > 100 ? 'good' : '');
+  row(k, 'keyboard considered up?', kbH > 150 ? 'YES' : 'no', kbH > 150 ? 'good' : '');
+  row(k, 'document.activeElement', document.activeElement ?
+      (document.activeElement.tagName.toLowerCase() +
+       (document.activeElement.id ? '#' + document.activeElement.id : '')) : 'none');
+  row(k, 'VirtualKeyboard API', ('virtualKeyboard' in navigator) ? 'available' : 'not available',
+      ('virtualKeyboard' in navigator) ? 'good' : '');
+
+  var c = document.getElementById('cjk'); c.innerHTML = '';
+  var cv = document.createElement('canvas').getContext('2d');
+  [13, 14, 18].forEach(function(size) {
+    cv.font = size + "px 'JetBrains Mono', Menlo, monospace";
+    var ascii = cv.measureText('M').width;
+    cv.font = size + "px 'JetBrains Mono', Menlo, 'PingFang TC', monospace";
+    var cjk = cv.measureText('中').width;
+    var gap = (ascii * 2 - cjk);
+    row(c, size + 'px  ascii / cjk', ascii.toFixed(2) + ' / ' + cjk.toFixed(2));
+    row(c, size + 'px  gap per CJK char', gap.toFixed(2) + 'px',
+        Math.abs(gap) < 0.5 ? 'good' : 'bad');
+  });
+
+  var d = document.getElementById('dev'); d.innerHTML = '';
+  row(d, 'pointer: coarse', matchMedia('(pointer: coarse)').matches);
+  row(d, 'max-width 768 matches', matchMedia('(max-width: 768px)').matches);
+  row(d, 'max-height 500 matches', matchMedia('(max-height: 500px)').matches);
+  row(d, 'userAgent', navigator.userAgent);
+}
+function measureUnit(u) {
+  var e = document.createElement('div');
+  e.style.cssText = 'position:absolute;visibility:hidden;height:' + u;
+  document.body.appendChild(e);
+  var h = Math.round(e.getBoundingClientRect().height);
+  e.remove(); return h;
+}
+function safeArea(side) {
+  var e = document.createElement('div');
+  e.style.cssText = 'position:absolute;visibility:hidden;height:env(safe-area-inset-' + side + ')';
+  document.body.appendChild(e);
+  var h = Math.round(e.getBoundingClientRect().height);
+  e.remove(); return h + 'px';
+}
+var n = 0;
+function log(m) {
+  var el = document.getElementById('log');
+  el.textContent += (++n) + '. ' + m + '\n';
+  el.scrollTop = el.scrollHeight;
+}
+var probe = document.getElementById('probe');
+['input', 'beforeinput', 'compositionstart', 'compositionupdate', 'compositionend'].forEach(function(ev) {
+  probe.addEventListener(ev, function(e) {
+    // Log inputType and the target range: these are what identify how an IME or
+    // autocorrect is actually delivering text, which is the only way to tell a
+    // real input-path problem from a rendering one.
+    var range = '';
+    try {
+      var r = e.getTargetRanges && e.getTargetRanges()[0];
+      if (r) range = ' | range=' + r.startOffset + '..' + r.endOffset;
+    } catch (err) {}
+    log(ev + ' | type=' + (e.inputType || '-') +
+        ' | data=' + JSON.stringify(e.data === undefined ? null : e.data) +
+        range + ' | value=' + JSON.stringify(probe.value.slice(-30)));
+    paint();
+  });
+});
+probe.addEventListener('focus', function() { log('focus'); setTimeout(paint, 350); });
+probe.addEventListener('blur', function() { log('blur'); setTimeout(paint, 350); });
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', function() {
+    log('vv resize -> h=' + Math.round(window.visualViewport.height)); paint();
+  });
+  window.visualViewport.addEventListener('scroll', paint);
+}
+window.addEventListener('orientationchange', function() { setTimeout(paint, 400); });
+window.addEventListener('resize', paint);
+paint();
+</script>
+</body></html>"""
+
+
 HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- interactive-widget=resizes-content makes the on-screen keyboard shrink the
+     LAYOUT viewport, not just the visual one. Chrome 108+ on Android only (it's
+     a Blink feature, so Chrome on iOS is excluded too) — harmless elsewhere, and
+     iOS Safari is handled by the visualViewport listener at the end of this file.
+     Deliberately NO user-scalable=no / maximum-scale: MDN and WCAG 1.4.4 both
+     call blocking zoom an accessibility failure, and iOS 10+ ignores it anyway. -->
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <title>webmux</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#09090b">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%230f0f13'/><text x='16' y='22' text-anchor='middle' font-family='Helvetica,sans-serif' font-weight='700' font-size='18' fill='%23e8a849'>W</text></svg>">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600&family=JetBrains+Mono:wght@300;400;500&display=swap" rel="stylesheet">
@@ -1321,7 +2981,6 @@ HTML = r"""<!DOCTYPE html>
   body.light .session-item.active { background: rgba(196,138,42,0.08); }
   body.light #sidebar { box-shadow: 1px 0 12px rgba(0,0,0,0.08); }
   body.light .modal-card { box-shadow: 0 24px 80px rgba(0,0,0,0.15); }
-  body.light .confirm-popup { box-shadow: 0 8px 32px rgba(0,0,0,0.12); }
 
   * { margin: 0; padding: 0; box-sizing: border-box; }
 
@@ -1384,6 +3043,35 @@ HTML = r"""<!DOCTYPE html>
      is a rare tweak, so it shouldn't sit there as permanent visual noise. */
   .sb-font-controls { display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s; }
   .sidebar-section:hover .sb-font-controls { opacity: 1; }
+  /* Expand/collapse all: always visible (no hover gate) so they work on touch. */
+  .sb-tree-controls { display: flex; gap: 2px; margin-left: auto; }
+
+  /* Touch key row — the soft keyboard has no Esc/Ctrl/Tab/arrows. Hidden by
+     default and shown only under `pointer: coarse`, so a desktop never pays for
+     it. Keys share the width evenly (ClaudeRemote uses weight(1f) for the same
+     reason): eleven fixed-width keys would overflow a 393px screen. */
+  .key-row { display: none; }
+  @media (pointer: coarse) {
+    .key-row {
+      display: flex; gap: 3px;
+      padding: 3px 4px;
+      background: var(--bg-sidebar);
+      border-top: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .key-btn {
+      flex: 1 1 0; min-width: 0;
+      padding: 7px 2px;
+      border-radius: 6px;
+      background: var(--bg-sidebar-hover);
+      color: var(--text-dim);
+      font-family: var(--mono); font-size: 11px;
+      text-align: center; white-space: nowrap; overflow: hidden;
+      user-select: none; -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .key-btn:active { background: var(--accent-dim); color: var(--accent); }
+  }
   .sb-font-btn {
     width: 20px; height: 18px; border-radius: 4px;
     display: flex; align-items: center; justify-content: center;
@@ -1443,16 +3131,31 @@ HTML = r"""<!DOCTYPE html>
   .session-item:hover .session-name { color: var(--text); }
   /* Ended (not-live) sessions read dimmed. */
   .session-item.dead .session-name { color: var(--text-muted); }
-  /* Unread (inbox model): new output since you last opened it → a LEADING dot
-     before the name, like an unread email. On the left so it never collides
-     with the rename/kill actions that slide in from the right on hover.
-     Cleared the moment you view the session. */
-  .session-item.unread .session-name::before,
-  .repo-group.unread .repo-name::before {
-    content: ''; display: inline-block;
-    width: 7px; height: 7px; border-radius: 50%; margin-right: 7px;
-    vertical-align: middle;
-    background: var(--accent); box-shadow: 0 0 6px var(--accent-glow);
+  /* Active = used within the last hour. Shown by COLOURING THE NAME, not with a
+     dot: a dot costs horizontal width on every row (and the phone has none to
+     spare), while colour is free. This replaced an "unread" model that kept a
+     per-session last-seen baseline in memory — it reset on every reload and
+     suppressed itself while the agent was busy, so in practice it never fired.
+     Recency needs no state at all: compare tmux's session_activity to now.
+     The colour CYCLES white↔yellow rather than sitting flat: in a list of 50
+     rows a static accent name reads like any other highlight and gets missed.
+     Slow (3s) and between two legible colours — never fading toward the
+     background — so it's a breath, not a strobe. No dot: a dot costs horizontal
+     width on every row and the phone has none to spare; colour is free. */
+  .session-item.recent .session-name,
+  .repo-group.recent .repo-name {
+    font-weight: 500;
+    animation: recent-breathe 3s ease-in-out infinite;
+  }
+  @keyframes recent-breathe {
+    0%, 100% { color: var(--text); }
+    50%      { color: var(--accent); }
+  }
+  /* WCAG 2.3.3: honour a reduced-motion preference. The name still shows accent
+     colour, it just stops cycling. */
+  @media (prefers-reduced-motion: reduce) {
+    .session-item.recent .session-name,
+    .repo-group.recent .repo-name { animation: none; color: var(--accent); }
   }
   .session-path {
     font-size: 11px; color: var(--text-muted); white-space: nowrap;
@@ -1461,9 +3164,10 @@ HTML = r"""<!DOCTYPE html>
   }
 
   /* Row actions overlay the right edge ONLY on hover → zero layout width, so the
-     session name always gets the full row. Stacked VERTICALLY so the overlay is
-     ~half the width (covers less of the name on hover). Gradient backdrop keeps
-     text under it readable. */
+     name always gets the full row. Gradient backdrop keeps text under it
+     readable. Only PROJECT rows have actions now (the "+" resume picker); session
+     rows have none, since webmux no longer kills sessions or deletes
+     transcripts. */
   .row-actions {
     position: absolute; top: 0; right: 3px; bottom: 0;
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px;
@@ -1471,15 +3175,7 @@ HTML = r"""<!DOCTYPE html>
     background: linear-gradient(to right, transparent, var(--bg-sidebar-hover) 55%);
     transition: opacity 0.12s;
   }
-  .session-item:hover .row-actions,
   .repo-group:hover .row-actions { opacity: 1; pointer-events: auto; }
-  .session-kill {
-    width: 22px; height: 18px; border-radius: 4px;
-    display: flex; align-items: center; justify-content: center;
-    color: var(--text-muted); font-size: 14px; cursor: pointer;
-    transition: background 0.15s, color 0.15s; flex-shrink: 0;
-  }
-  .session-kill:hover { background: var(--red-dim); color: var(--red); }
 
   /* ===== Sidebar tree (VS Code-style): CATEGORY > PROJECT > SESSION =====
      Even indent staircase, carets absolutely positioned, one font size, one
@@ -1497,7 +3193,7 @@ HTML = r"""<!DOCTYPE html>
   /* Project containing the session you're attached to — accent bar + faint tint
      is enough to show which project is on the terminal (even when collapsed).
      No name recolouring: the bar+tint IS the signal, and recolouring the name
-     would just collide with the accent `unread` name. */
+     would just collide with the accent `recent` name. */
   .repo-group.has-active { background: var(--bg-sidebar-active); }
   .repo-group.has-active::after {
     content: ''; position: absolute;
@@ -1573,24 +3269,6 @@ HTML = r"""<!DOCTYPE html>
   }
   .conv-loading.nested { padding: 7px 12px 7px var(--tree-sess); font-size: 11px; color: var(--text-muted); font-style: italic; }
 
-  .history-section { color: var(--text-muted); font-size: 11px; }
-  .history-item {
-    display: flex; align-items: center; gap: 10px;
-    padding: 8px 12px 8px 10px; cursor: pointer; opacity: 0.5;
-    border-left: 2px dashed var(--border-light); margin-left: 12px;
-    transition: all 0.15s; position: relative;
-  }
-  .history-item:hover { background: var(--bg-sidebar-hover); opacity: 0.8; }
-  .history-item .session-name { color: var(--text-muted); }
-  .history-item .session-dot { background: var(--text-muted); opacity: 0.3; }
-  .history-item .history-remove {
-    opacity: 0; width: 22px; height: 22px; border-radius: 5px;
-    display: flex; align-items: center; justify-content: center;
-    color: var(--text-muted); font-size: 14px; cursor: pointer;
-    transition: all 0.15s; flex-shrink: 0;
-  }
-  .history-item:hover .history-remove { opacity: 0.6; }
-  .history-item .history-remove:hover { opacity: 1 !important; color: var(--red); }
 
   /* Single row of equal-weight icon buttons */
   .sidebar-bottom {
@@ -1670,6 +3348,14 @@ HTML = r"""<!DOCTYPE html>
   }
   #terminal-container .xterm { height: 100%; }
 
+  /* ONE row, scrollable horizontally — same rule on every device, no media
+     query. The eight controls need ~412px, so on a 393px phone the settings gear
+     ended up past the right edge and unreachable. Scrolling gives reach at zero
+     extra height (wrapping to a second row cost ~11% of a phone screen for
+     controls used once a session).
+     On a desktop this is inert: 412px of content in a 1180px bar never scrolls,
+     so the appearance is unchanged — which is the point. A phone-only variant of
+     this rule is what made the two platforms drift apart. */
   .terminal-status {
     padding: 6px 16px;
     background: var(--bg-sidebar);
@@ -1680,7 +3366,18 @@ HTML = r"""<!DOCTYPE html>
     display: flex;
     align-items: center;
     gap: 12px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;   /* iOS momentum */
+    scrollbar-width: none;               /* Firefox */
   }
+  .terminal-status::-webkit-scrollbar { display: none; }
+  /* Nothing may shrink, or the row collapses instead of scrolling and the
+     controls go out of reach again — the original bug. */
+  .terminal-status > * { flex-shrink: 0; }
+  /* ...except the spacer, whose whole job is to absorb slack when there is any
+     and vanish when there isn't. */
+  .terminal-status > .status-spacer { flex: 1 1 0; min-width: 0; }
   .terminal-status .connected { color: var(--green); }
   .terminal-status .disconnected { color: var(--red); }
   .font-controls {
@@ -1843,33 +3540,12 @@ HTML = r"""<!DOCTYPE html>
     font-size: 10px; font-weight: 500; color: var(--accent);
     background: var(--accent-dim); border-radius: 4px; padding: 1px 6px; margin-left: 6px;
   }
+  /* The resume picker is the only modal with BOTH a flex:1 scrolling list and a
+     footer. Without this the footer gets squeezed by the list and overlaps the
+     last row (buttons sitting on top of a half-clipped conversation). */
+  #rp-modal .np-actions { flex-shrink: 0; }
 
   /* --- Confirm Popup --- */
-  .confirm-popup {
-    position: fixed;
-    background: var(--bg-sidebar);
-    border: 1px solid var(--border-light);
-    border-radius: 10px;
-    padding: 14px 16px;
-    box-shadow: 0 8px 32px rgba(0,0,0,0.5);
-    z-index: 60;
-    font-size: 13px;
-    display: flex; align-items: center; gap: 10px;
-  }
-  .confirm-popup button {
-    padding: 5px 14px;
-    border-radius: 6px;
-    border: none;
-    cursor: pointer;
-    font-family: var(--font);
-    font-size: 12px;
-    font-weight: 500;
-    transition: all 0.1s;
-  }
-  .confirm-popup .btn-kill { background: var(--red-dim); color: var(--red); }
-  .confirm-popup .btn-kill:hover { background: var(--red); color: #fff; }
-  .confirm-popup .btn-cancel { background: var(--bg-sidebar-hover); color: var(--text-dim); }
-  .confirm-popup .btn-cancel:hover { color: var(--text); }
 
   /* Floating hover tooltip — escapes the fixed-width sidebar so long session
      names + full meta are readable without widening the sidebar. */
@@ -1921,16 +3597,7 @@ HTML = r"""<!DOCTYPE html>
   .icon-btn:hover { opacity: 1; color: var(--accent); }
   #file-input { display: none; }
 
-  #mobile-keys {
-    display: none; gap: 4px;
-  }
-  .mkey {
-    padding: 2px 6px; border-radius: 4px; cursor: pointer;
-    background: var(--bg-sidebar-hover); color: var(--text-dim);
-    font-family: var(--mono); font-size: 11px;
-    user-select: none; -webkit-tap-highlight-color: transparent;
-  }
-  .mkey:active { background: var(--accent-dim); color: var(--accent); }
+
 
   @media (max-width: 768px) {
     #sidebar { position: fixed; height: 100%; z-index: 30; }
@@ -1938,7 +3605,9 @@ HTML = r"""<!DOCTYPE html>
     #sidebar-toggle { display: flex !important; }
   }
   @media (pointer: coarse) {
-    #mobile-keys { display: inline-flex; }
+    .font-btn, .sb-icon, .upload-btn { min-width: 40px; min-height: 36px;
+            display: inline-flex; align-items: center; justify-content: center; }
+    .session-item, .repo-group, .category-header { min-height: 40px; }
   }
 </style>
 </head>
@@ -1954,19 +3623,24 @@ HTML = r"""<!DOCTYPE html>
   </div>
   <div class="sidebar-section">
     <span>Projects</span>
+    <!-- Always visible, unlike the hover-only font controls beside them: a phone
+         has no hover, so a hover-gated control is unreachable there. -->
+    <span class="sb-tree-controls">
+      <span class="sb-font-btn" onclick="expandAllProjects()" title="Expand all projects">&#9662;</span>
+      <span class="sb-font-btn" onclick="collapseAllProjects()" title="Collapse all projects">&#9656;</span>
+    </span>
     <span class="sb-font-controls">
       <span class="sb-font-btn" onclick="changeSidebarFont(-1)" title="Smaller sidebar text">A-</span>
       <span class="sb-font-btn" onclick="changeSidebarFont(1)" title="Larger sidebar text">A+</span>
     </span>
   </div>
   <div id="session-list"></div>
-  <div class="sidebar-section history-section" id="history-header" style="display:none">History</div>
-  <div id="history-list"></div>
   <div class="sidebar-bottom">
     <button class="sb-icon" onclick="openModal()" title="Open project"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></button>
     <button class="sb-icon" onclick="newProject()" title="New project"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
     <button class="sb-icon" onclick="addCategory()" title="New category"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v4M10 13h4"/></svg></button>
     <button class="sb-icon" id="restart-all-btn" onclick="restartAll()" title="Restart all Claude sessions"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>
+    <button class="sb-icon" id="restore-btn" onclick="restoreSessions()" style="display:none" title="Restore saved sessions"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 2.64-6.36"/><path d="M3 3v6h6"/><path d="M12 8v4l3 2"/></svg></button>
     <button class="sb-icon" onclick="toggleSidebar()" title="Hide sidebar"><svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
   </div>
 </div>
@@ -1980,18 +3654,36 @@ HTML = r"""<!DOCTYPE html>
     <div class="icon">&#9002;</div>
     <div class="hint">Select a session to connect</div>
   </div>
+  <!-- Touch-only key row. Keys and labels match ClaudeRemote's TerminalKeysBar so
+       muscle memory carries between the two clients. Phone-only by deliberate
+       exception: a soft keyboard has no Esc/Ctrl/Tab/arrows, so without this the
+       phone simply cannot send them — unlike the other phone-vs-desktop
+       divergences that were removed, this is a missing capability, not a
+       restyling. Hidden on desktop, where a real keyboard already has the keys. -->
+  <!-- Sequences are HTML character references (&#27; = ESC, &#3; = ^C, ...), NOT
+       JS escapes: an HTML attribute is literal text, so data-seq="\x1b" would
+       send the four characters backslash-x-1-b instead of one ESC byte. -->
+  <div class="key-row" id="key-row">
+    <span class="key-btn" data-seq="&#27;">Esc</span>
+    <span class="key-btn" data-seq="&#3;">C-c</span>
+    <span class="key-btn" data-seq="&#2;">C-b</span>
+    <span class="key-btn" data-seq="&#9;">Tab</span>
+    <span class="key-btn" data-seq="&#27;[Z">&#8679;Tab</span>
+    <span class="key-btn" data-seq="&#13;">Ent</span>
+    <span class="key-btn" data-seq="&#127;">&#9003;</span>
+    <span class="key-btn" data-seq="&#27;[D">&#8592;</span>
+    <span class="key-btn" data-seq="&#27;[A">&#8593;</span>
+    <span class="key-btn" data-seq="&#27;[B">&#8595;</span>
+    <span class="key-btn" data-seq="&#27;[C">&#8594;</span>
+  </div>
   <div class="terminal-status">
     <span id="conn-status" class="connected">online</span>
     <span id="conn-session">—</span>
-    <span id="mobile-keys">
-      <span class="mkey" onclick="sendKey('\x03')">^C</span>
-      <span class="mkey" onclick="sendKey('\x04')">^D</span>
-      <span class="mkey" onclick="sendKey('\t')">Tab</span>
-      <span class="mkey" onclick="sendKey('\x1b')">Esc</span>
-      <span class="mkey" onclick="sendKey('\x1b[A')">↑</span>
-      <span class="mkey" onclick="sendKey('\x1b[B')">↓</span>
-    </span>
-    <span style="flex:1"></span>
+    <!-- Pushes the controls right when there's room. `flex: 1 1 0` (not the bare
+         `flex:1`, which is 1 1 0% but is exempted from the shrink rule below)
+         lets it collapse to nothing on a narrow screen instead of eating the
+         scroll width and pushing the controls out of reach. -->
+    <span class="status-spacer"></span>
     <span class="upload-btn" onclick="document.getElementById('file-input').click()" title="Attach files"><svg viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg><span class="btn-label">attach</span></span>
     <span class="font-controls">
       <span class="font-btn" onclick="changeFontSize(-1)" title="Smaller (Ctrl+-)">A-</span>
@@ -2042,10 +3734,11 @@ HTML = r"""<!DOCTYPE html>
       <span class="modal-close" onclick="closeNewSession()">&times;</span>
     </div>
     <div class="np-body">
-      <label class="np-label" for="ns-name">Session name <span style="opacity:.6;text-transform:none;font-weight:400">(optional)</span></label>
-      <input class="np-input" id="ns-name" placeholder="blank = auto" autocomplete="off" spellcheck="false"
-             onkeydown="if(event.key==='Enter')submitNewSession();if(event.key==='Escape')closeNewSession()" />
-      <label class="np-label" for="ns-branch" style="margin-top:14px">Git branch <span style="opacity:.6;text-transform:none;font-weight:400">(optional — checkout / create)</span></label>
+      <!-- No session-name field on purpose. The name shown in the sidebar comes
+           from Claude Code's own session registry, and Claude overwrites whatever
+           was passed at creation (its auto-title, or /rename). So asking for a
+           name here only ever produced a value that got discarded. -->
+      <label class="np-label" for="ns-branch">Git branch <span style="opacity:.6;text-transform:none;font-weight:400">(optional — checkout / create)</span></label>
       <input class="np-input" id="ns-branch" placeholder="blank = current branch" autocomplete="off" spellcheck="false"
              onkeydown="if(event.key==='Enter')submitNewSession();if(event.key==='Escape')closeNewSession()" />
       <div class="np-hint" id="ns-warn" style="display:none;color:var(--red)"></div>
@@ -2053,6 +3746,20 @@ HTML = r"""<!DOCTYPE html>
     <div class="np-actions">
       <button class="np-btn np-cancel" onclick="closeNewSession()">Cancel</button>
       <button class="np-btn np-create" onclick="submitNewSession()">Create</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-overlay" id="rp-modal">
+  <div class="modal-card">
+    <div class="modal-header">
+      <span class="modal-title" id="rp-title">Sessions</span>
+      <span class="modal-close" onclick="closeResumePicker()">&times;</span>
+    </div>
+    <div class="modal-list" id="rp-list"></div>
+    <div class="np-actions">
+      <button class="np-btn np-cancel" onclick="closeResumePicker()">Cancel</button>
+      <button class="np-btn np-create" onclick="rpNewSession()">New session</button>
     </div>
   </div>
 </div>
@@ -2070,8 +3777,108 @@ HTML = r"""<!DOCTYPE html>
 
 <script>
 var activeSession = null;
-var lastSeenActivity = {};
 var sessions = [];
+
+// --- Font Size ---
+// ONE source of truth: same key, same default, same behaviour on every device.
+// There is deliberately no phone-specific sizing. A per-device-class key and a
+// smaller phone default existed here and were removed — see the note in
+// CLAUDE.md. Divergence is what made the phone unpredictable: the two platforms
+// drifted apart and every new symptom got its own device check.
+var FONT_KEY = 'webmux-font-size';
+var termFontSize = parseInt(localStorage.getItem(FONT_KEY) || '18', 10);
+
+var IS_TOUCH = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+// Where New Project creates directories. Fetched from the server, because it
+// is configurable (WEBMUX_DEV_ROOT) — the dialog used to hardcode a path.
+var DEV_ROOT_LABEL = '~/Developer';
+
+// --- CJK alignment: solved with a font, not with tracking ---
+//
+// The problem is arithmetic and has no tracking solution. Ordinary monospace
+// fonts render ASCII at ~0.6em (measured from the file: Menlo 1233/2048 =
+// 0.602em) while a CJK glyph is a 1.0em square. xterm gives a wide glyph TWO
+// cells, so cell width has to satisfy both:
+//     cell = 0.602em  → two cells = 1.204em for a 1.0em glyph → 3.6px gap @18px
+//     cell = 0.500em  → CJK fits exactly, but ASCII is squeezed by 1.63px
+// Since 0.602 x 2 != 1.0, negative tracking only slides along that trade-off. The
+// shipped -4 device px hit gap = 0.00px by compressing ASCII 17% — which is why
+// text read as "too tight" and CJK glyphs touched each other.
+//
+// Sarasa Mono is exactly 0.5em / 1.0em (verified against the downloaded woff2:
+// A/M/i/l/0/9 all advance 500/1000, 中 advances 1000/1000). Two cells then equal
+// one CJK glyph with ASCII at its natural width — no gap AND no squeeze — so
+// letterSpacing stays 0 and there is nothing to tune.
+//
+// TOUCH ONLY, and the font is injected rather than <link>ed so a DESKTOP NEVER
+// FETCHES IT: no stylesheet request, no font bytes, renderer byte-identical.
+// Cost on a phone: the CSS is split into 97 unicode-range shards, so only the
+// ones covering characters actually on screen are fetched (ASCII + common CJK
+// live in shard 96, 21 KB; a realistic page of mixed Chinese measured ~753 KB
+// total, against 2.3 MB for the whole family), cached thereafter.
+var TERM_FONT = "'JetBrains Mono', Menlo, 'PingFang TC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', monospace";
+if (IS_TOUCH) {
+  TERM_FONT = "'SarasaMonoCL-Regular', " + TERM_FONT;
+  var fl = document.createElement('link');
+  fl.rel = 'stylesheet';
+  fl.href = 'https://cdn.jsdelivr.net/npm/sarasa-mono-web@0.1.0/fonts/SarasaMonoCL-Regular/SarasaMonoCL-Regular.css';
+  document.head.appendChild(fl);
+  // The face must be FORCED to load, and the terminal must not be built until it
+  // has. Two separate traps here, both hit in production:
+  //
+  // 1. `document.fonts.ready` resolves without loading anything: a @font-face is
+  //    only fetched when the browser lays out a DOM node needing that glyph, and
+  //    xterm draws to a CANVAS. Measured: every face stayed `unloaded`, zero woff2
+  //    requests, ASCII still 0.600em. `document.fonts.load()` is what actually
+  //    requests it.
+  // 2. Loading it and re-fitting AFTERWARDS is not enough — that was v1.25.1 and
+  //    it looked worse than doing nothing. xterm freezes cell width when it's
+  //    constructed, so the first paint uses fallback metrics (0.6em) and later
+  //    shards change the width underneath text that's already on screen. The
+  //    result is a page where some lines are spaced for 0.6em and some for 0.5em:
+  //    "中英夾插就變得很亂 … 然後又太空字距 … 有時又太窄".
+  //
+  // So: gate terminal construction on the font. `fontReady` is a promise every
+  // caller of initTerminal() awaits, and it NEVER rejects — a CDN failure must
+  // degrade to the fallback font, not to a terminal that won't open.
+  // THIRD trap: document.fonts.load() must not run until the STYLESHEET has
+  // loaded. Called straight after appendChild, the @font-face rules don't exist
+  // yet, so load() finds no matching face and resolves instantly having fetched
+  // nothing — measured: zero sarasa responses and ASCII at 0.889em (the browser's
+  // last-resort font), with fonts.check() still returning true, which is why this
+  // looked fine. Chain on the link's own load event.
+  window.fontReady = (document.fonts && document.fonts.load)
+    ? new Promise(function(res) {
+        fl.addEventListener('load', res);
+        fl.addEventListener('error', res);       // CDN down → fall back, don't hang
+      }).then(function() {
+        // Load at the CURRENT size only; changeFontSize() re-fits, and asking for
+        // sizes you never use just fetches the same shards again.
+        return Promise.all(['ABC abc 012', '中文字型測試'].map(function(probe) {
+          return document.fonts.load(termFontSize + "px 'SarasaMonoCL-Regular'", probe)
+                               .catch(function() {});
+        }));
+      }).then(function() {}).catch(function() {})
+    : Promise.resolve();
+  // Don't let a stalled CDN hold the terminal hostage. 3s then proceed with
+  // whatever is available; the font still applies once it lands, and by then the
+  // re-fit below corrects the metrics.
+  window.fontReady = Promise.race([
+    window.fontReady,
+    new Promise(function(res) { setTimeout(res, 3000); })
+  ]);
+}
+if (!window.fontReady) window.fontReady = Promise.resolve();
+
+
+// "Active" = tmux recorded activity in this session within the last hour.
+// Deliberately stateless: it's a pure function of tmux's own session_activity,
+// so it survives reloads, needs no bookkeeping, and can't drift out of sync.
+var ACTIVE_WINDOW_SECS = 3600;
+function isActiveRecently(activity) {
+  if (!activity) return false;
+  return (Date.now() / 1000 - activity) < ACTIVE_WINDOW_SECS;
+}
 var allProjects = [];
 var ws = null;
 var groupCfg = {categories: [], assign: {}, names: {}};  // categories:[names], assign:{cwd:category}, names:{convId:customName}
@@ -2107,9 +3914,13 @@ function initTerminal() {
   document.getElementById('font-size-display').textContent = termFontSize;
   term = new Terminal({
     fontSize: termFontSize,
-    fontFamily: "'JetBrains Mono', Menlo, 'PingFang TC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', monospace",
+    // Sarasa Mono first on touch (exactly 0.5em/1.0em, so CJK aligns with no
+    // tracking); unchanged stack on desktop. See TERM_FONT.
+    fontFamily: TERM_FONT,
     fontWeight: 400,
     fontWeightBold: 600,
+    // 0 everywhere: Sarasa's exact 0.5em/1.0em metrics make two cells equal
+    // one CJK glyph on their own, so there is nothing to compensate for.
     letterSpacing: 0,
     lineHeight: 1.2,
     cursorBlink: true,
@@ -2165,11 +3976,20 @@ function initTerminal() {
     return true;
   });
 
+
   term.onData(function(data) {
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(new TextEncoder().encode(data));
     }
+    // Submitting a line means "I'm done typing", so put the keyboard away —
+    // otherwise the reply arrives behind it. Defined only on touch devices.
+    if (data === '\r' && window.onSubmitLine) window.onSubmitLine();
   });
+
+  // Touch only, so the desktop input path stays byte-identical. See the comment
+  // on installMissingInputFix for why an interception layer is justified here
+  // when the earlier installInputFix was not.
+  if (IS_TOUCH) installMissingInputFix(term);
 
   term.onResize(function(size) {
     document.getElementById('term-size').textContent = size.cols + 'x' + size.rows;
@@ -2218,13 +4038,156 @@ function resumeConversation(cwd, convId) {
   });
 }
 
-function connectSession(name) {
+// --- Auto-reconnect ---------------------------------------------------------
+// A dropped socket used to just print "disconnected" and sit there dead, so the
+// only way back was a page reload. On a phone that happens constantly (lock the
+// screen, switch apps, and the browser suspends the tab), but it hits desktop
+// too — sleep, or a flaky network. tmux keeps the session alive either way, so
+// reconnecting restores everything.
+var reconnectTimer = null;
+var reconnectDelay = 0;          // grows on repeated failure
+var reconnectTarget = null;      // session to reconnect to (null = don't)
+var RECONNECT_MAX = 30000;
+
+function cancelReconnect() {
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  reconnectDelay = 0;
+  reconnectTarget = null;
+}
+
+function scheduleReconnect(name) {
+  if (reconnectTimer || !name) return;
+  // Back off so a server that's actually down doesn't get hammered: 1s, 2s,
+  // 4s … capped. Reset to 1s on every successful open.
+  reconnectDelay = reconnectDelay ? Math.min(reconnectDelay * 2, RECONNECT_MAX) : 1000;
+  reconnectTarget = name;
+  var secs = Math.round(reconnectDelay / 1000);
+  setConnStatus('reconnecting in ' + secs + 's', false);
+  reconnectTimer = setTimeout(function() {
+    reconnectTimer = null;
+    if (reconnectTarget) connectSession(reconnectTarget, true);
+  }, reconnectDelay);
+}
+
+// --- Input fix: dictation, autocorrect and CJK IME (BOTH platforms) ---
+//
+// THE BUG (in xterm 5.5.0, which we pin — verified by reading its source):
+//
+//   a) Terminal.ts:1176 forwards an `input` event only when
+//      `ev.inputType === 'insertText'`. Dictation, autocorrect and Safari/
+//      WKWebView IME emit `insertReplacementText`, which is therefore DROPPED.
+//      (Upstream PR #5704 documents this for Korean IME.)
+//
+//   b) CompositionHelper._handleAnyTextareaChanges computes its delta as
+//          newValue.replace(oldValue, '')
+//      That is a STRING replace, so it only yields a correct delta while
+//      oldValue remains a contiguous substring of newValue. Dictation REWRITES
+//      the sentence as it refines it ("可" → "可是" → "可是這個…"), so the match
+//      fails and control reaches the final branch, which sends `newValue` —
+//      the WHOLE accumulated textarea — as if it were new input.
+//      Worse, the textarea is only cleared on Enter/Ctrl+C, and capitals and
+//      spaces escape preventDefault(), so it accumulates. That is what turns
+//      one sentence into "可可是可是這個可是這個會…". (Upstream #6078, open.)
+//
+// THE FIX: own the textarea before xterm's logic can misread it. On every
+// `beforeinput` we know the exact replacement range, so we can compute a REAL
+// diff (common prefix/suffix) and emit only what changed — then blank the
+// textarea so xterm's accumulate-and-resend path has nothing left to resend.
+//
+// --- installMissingInputFix(): send what xterm demonstrably dropped ---
+//
+// TOUCH ONLY. Desktop never runs this, so it is byte-identical there.
+//
+// The bug (known-bugs.md #4): on an iPhone with a Chinese IME, a space after a
+// composition never reaches the shell. Measured on device across 360 events — 23
+// `onData`, ZERO carrying a space, while every Chinese word went through.
+//
+// Why xterm drops it. With an IME active iOS reports `keyCode: 229` for EVERY
+// key, so space takes CompositionHelper.keydown's 229 branch (5.5.0 line 109) into
+// `_handleAnyTextareaChanges()`. That snapshots `textarea.value` synchronously,
+// re-reads it after `setTimeout(..., 0)`, and emits only if the two differ. But
+// xterm's textarea accumulates and is never cleared, and iOS writes at its own
+// moment, so the two reads come back equal (measured `lens: "0>0"`) and all three
+// of its emit branches are skipped. `triggerDataEvent` is never called.
+//
+// Why THIS hook is not the installInputFix() that was deleted. That one computed
+// its own diff and BLANKED the textarea in `beforeinput`, which defeated
+// `_finalizeComposition`'s deferred `substring()` read and swallowed input; and
+// merely dropping the blanking made xterm's independent `compositionend` path fire
+// too, sending "測試" 3x. Three variants failed for the same reason: none of them
+// could tell whether xterm had ALREADY sent the text.
+//
+// This one can, and that is the whole design. Event order makes it deterministic:
+// `keydown` fires before `beforeinput`, so xterm's `setTimeout(0)` is registered
+// FIRST and therefore runs first. A `setTimeout(0)` registered from our
+// `beforeinput` handler is guaranteed to run after xterm has had its chance. So we
+// watch `onData`, and only if nothing carrying that text came out do we send it
+// ourselves. We never preventDefault, never touch `textarea.value`, and never
+// race the composition machinery.
+function installMissingInputFix(term) {
+  var ta = term.textarea;
+  if (!ta) return;
+
+  var lastSent = '';
+  var lastSentAt = 0;
+  term.onData(function(d) { lastSent = d; lastSentAt = Date.now(); });
+
+  ta.addEventListener('beforeinput', function(e) {
+    // Only plain text insertions. Composition is xterm's job and it does it
+    // correctly — `isComposing` keeps us out of it entirely.
+    if (e.inputType !== 'insertText' || e.isComposing) return;
+    var data = e.data;
+    if (!data) return;
+
+    // iOS inserts U+00A0 NO-BREAK SPACE while a CJK IME is active. A shell wants
+    // a real space: nbsp is a different character and would reach the command
+    // line as one. (xterm itself passes nbsp through untouched when it does emit,
+    // verified — so normalising here is the only place it happens.)
+    var text = data.replace(/ /g, ' ');
+
+    setTimeout(function() {
+      // Did xterm emit this within the window? If so, leave it alone.
+      var fresh = (Date.now() - lastSentAt) < 250;
+      if (fresh && (lastSent === text || lastSent === data)) return;
+      if (fresh && lastSent.length && text.indexOf(lastSent) >= 0) return;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(new TextEncoder().encode(text));
+      }
+    }, 0);
+  }, true);
+}
+
+function setConnStatus(text, ok) {
+  var el = document.getElementById('conn-status');
+  if (!el) return;
+  el.textContent = text;
+  el.className = ok ? 'connected' : 'disconnected';
+}
+
+function connectSession(name, isRetry) {
+  // Wait for the terminal font before EVER constructing the terminal. xterm
+  // freezes cell width at construction, so opening first and re-fitting later
+  // means the first paint uses fallback metrics and every font shard that lands
+  // afterwards re-flows text already on screen — some lines spaced for 0.6em,
+  // some for 0.5em. That was v1.25.1 and it looked worse than no font at all.
+  // Re-entrant by design: fontReady resolves immediately once settled, and after
+  // the terminal exists this whole branch is skipped.
+  if (!term && window.fontReady) {
+    var pending = window.fontReady;
+    window.fontReady = null;                    // only ever wait once
+    pending.then(function() { connectSession(name, isRetry); });
+    return;
+  }
   // Already attached to this session with a live socket — nothing to do.
   if (name === activeSession && ws && ws.readyState === WebSocket.OPEN) {
     if (term) term.focus();
     return;
   }
+  if (!isRetry) cancelReconnect();   // a manual switch abandons any retry
   if (ws) {
+    // Closing on purpose — make sure onclose doesn't read it as a drop and
+    // start reconnecting to the session we just navigated away from.
+    ws.onclose = null;
     ws.close();
     ws = null;
     wsConnected = false;
@@ -2232,8 +4195,6 @@ function connectSession(name) {
 
   activeSession = name;
   localStorage.setItem('webmux-last-session', name);
-  var cur = sessions.find(function(s) { return s.name === name; });
-  if (cur) lastSeenActivity[name] = cur.activity || 0;
   historyLimit = 500;
   historyTotal = 0;
   location.hash = encodeURIComponent(name);
@@ -2242,8 +4203,8 @@ function connectSession(name) {
   document.getElementById('no-session').style.display = 'none';
   document.getElementById('terminal-container').style.display = 'block';
   document.getElementById('conn-session').textContent = name;
-  document.getElementById('conn-status').textContent = 'connecting...';
-  document.getElementById('conn-status').className = 'disconnected';
+  setConnStatus(isRetry ? 'reconnecting...' : 'connecting...', false);
+  if (!isRetry) closeSidebarIfOverlay();
 
   initTerminal();
   term.clear();
@@ -2261,9 +4222,10 @@ function connectSession(name) {
 
   ws.onopen = function() {
     wsConnected = true;
+    reconnectDelay = 0;            // healthy again — next drop retries fast
+    reconnectTarget = null;
     renderSessions();
-    document.getElementById('conn-status').textContent = 'connected';
-    document.getElementById('conn-status').className = 'connected';
+    setConnStatus('connected', true);
     // Re-fit in case layout settled between connect and open, then send the
     // authoritative size once. tmux already attached at the URL size, so this
     // is a correction, not the primary sizing — and a SIGWINCH forces a redraw.
@@ -2282,104 +4244,38 @@ function connectSession(name) {
   ws.onclose = function() {
     wsConnected = false;
     renderSessions();
-    document.getElementById('conn-status').textContent = 'disconnected';
-    document.getElementById('conn-status').className = 'disconnected';
+    setConnStatus('disconnected', false);
+    // Only chase a session we're still supposed to be on.
+    if (activeSession === name) scheduleReconnect(name);
   };
 
   ws.onerror = function() {
-    document.getElementById('conn-status').textContent = 'error';
-    document.getElementById('conn-status').className = 'disconnected';
+    setConnStatus('error', false);
   };
 }
 
+// Coming back to a suspended tab: the socket is usually already dead but the
+// browser hasn't fired onclose yet, so check the real readyState and reconnect
+// immediately instead of waiting out the backoff. This is the difference
+// between "unlock the phone and it's just there" and "reload the page".
+document.addEventListener('visibilitychange', function() {
+  if (document.visibilityState !== 'visible' || !activeSession) return;
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+  cancelReconnect();
+  connectSession(activeSession, true);
+});
+
 // --- Sessions ---
-
-function getSessionHistory() {
-  try { return JSON.parse(localStorage.getItem('webmux-session-history') || '[]'); }
-  catch(e) { return []; }
-}
-
-function saveSessionHistory(history) {
-  localStorage.setItem('webmux-session-history', JSON.stringify(history));
-}
-
-function removeFromHistory(name) {
-  var history = getSessionHistory().filter(function(h) { return h.name !== name; });
-  saveSessionHistory(history);
-  renderHistory(history);
-}
-
-function restoreFromHistory(name, cwd) {
-  fetch('/api/sessions/create', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({name: name, directory: cwd})
-  })
-  .then(function(r) { return r.json(); })
-  .then(function(data) {
-    if (data.ok) {
-      removeFromHistory(name);
-      setTimeout(function() {
-        loadSessions();
-        setTimeout(function() { connectSession(data.name); }, 500);
-      }, 1000);
-    }
-  });
-}
-
-function renderHistory(history) {
-  var header = document.getElementById('history-header');
-  var list = document.getElementById('history-list');
-  list.innerHTML = '';
-  if (!history.length) {
-    header.style.display = 'none';
-    return;
-  }
-  header.style.display = '';
-  history.forEach(function(h) {
-    var el = document.createElement('div');
-    el.className = 'history-item';
-    var sp = shortPath(h.cwd);
-    el.innerHTML =
-      '<span class="session-dot"></span>' +
-      '<div class="session-info">' +
-        '<div class="session-name">' + esc(h.name) + '</div>' +
-        '<div class="session-path">' + esc(sp) + '</div>' +
-      '</div>' +
-      '<span class="history-remove">&times;</span>';
-    el.querySelector('.session-info').onclick = function() { restoreFromHistory(h.name, h.cwd); };
-    el.querySelector('.history-remove').onclick = function(e) {
-      e.stopPropagation();
-      removeFromHistory(h.name);
-    };
-    list.appendChild(el);
-  });
-}
 
 function loadSessions() {
   fetch('/api/sessions')
     .then(function(r) { return r.json(); })
     .then(function(data) {
       sessions = data;
-      // Inbox baseline: the first time we ever see a session, record its current
-      // activity as "seen" — so it starts read, and only NEW output after that
-      // marks it unread. (Without this, lastSeenActivity stays undefined and the
-      // unread dot never fires.) The attached session is always kept read.
-      data.forEach(function(s) {
-        if (lastSeenActivity[s.name] === undefined) lastSeenActivity[s.name] = s.activity || 0;
-      });
-      if (activeSession) {
-        var cur = data.find(function(s) { return s.name === activeSession; });
-        if (cur) lastSeenActivity[activeSession] = cur.activity || 0;
-      }
-      var activeNames = data.map(function(s) { return s.name; });
-      var raw = getSessionHistory();
-      var history = raw.filter(function(h) {
-        return activeNames.indexOf(h.name) === -1;
-      });
-      if (history.length !== raw.length) saveSessionHistory(history);
       renderSessions();
-      renderHistory(history);
+      // Keep an open resume picker in step with the poll, so a session that
+      // starts/dies while you're looking at it doesn't show a stale row.
+      if (rpCwd) renderResumePicker();
       if (!activeSession && sessions.length > 0) {
         var hash = decodeURIComponent(location.hash.slice(1));
         var last = localStorage.getItem('webmux-last-session') || '';
@@ -2388,13 +4284,6 @@ function loadSessions() {
         if (found) connectSession(target);
       }
     });
-}
-
-// Sanitize a name the same way the backend clean_name() does (spaces + unsafe
-// chars → '-', collapse, trim) so a conversation name and its tmux session name
-// compare equal even though one may keep spaces.
-function treeCleanName(s) {
-  return String(s || '').trim().replace(/[^A-Za-z0-9_-]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').toLowerCase();
 }
 
 // --- Project order (by cwd) persistence ---
@@ -2406,7 +4295,7 @@ function saveProjectOrder(order) {
   localStorage.setItem('webmux-project-order', JSON.stringify(order));
 }
 
-// Label a project by the last path segment (e.g. /Users/x/Developer/webmux → webmux).
+// Label a project by the last path segment (e.g. /Users/x/Developer/leo-chang/webmux → webmux).
 function projName(cwd) { return cwd.replace(/\/+$/, '').split('/').pop() || cwd; }
 
 // Group live tmux sessions into projects keyed by cwd, ordered by saved order.
@@ -2528,15 +4417,11 @@ function makeHistoryRow(cwd, c, liveName) {
   var el = document.createElement('div');
   var isAttached = liveName && liveName === activeSession;
   var isLive = !!liveName;
-  // Unread = inbox model: this live session produced new output since you last
-  // viewed it, you're not viewing it now, AND the agent has FINISHED (Claude's
-  // own status is idle, not busy) — so the dot means "a completed answer is
-  // waiting", not "still typing". Cleared when you open it.
-  var isUnread = isLive && !isAttached && (function() {
+  var isRecent = isLive && (function() {
     var s = sessions.find(function(x) { return x.name === liveName; });
-    return s && !s.busy && s.activity && lastSeenActivity[liveName] !== undefined && s.activity > lastSeenActivity[liveName];
+    return !!(s && isActiveRecently(s.activity));
   })();
-  el.className = 'session-item nested hist' + (isAttached ? ' active' : '') + (isLive ? ' live' : '') + (isUnread ? ' unread' : '') + (isLive ? '' : ' dead');
+  el.className = 'session-item nested hist' + (isAttached ? ' active' : '') + (isLive ? ' live' : '') + (isRecent ? ' recent' : '') + (isLive ? '' : ' dead');
   // Title priority: Claude Code's own session name (set via /rename) → webmux
   // display name (for ended sessions Claude can't rename) → summary → the live
   // tmux session name (the name the user typed when creating it, before Claude
@@ -2551,31 +4436,41 @@ function makeHistoryRow(cwd, c, liveName) {
     var ls = sessions.find(function(x) { return x.name === liveName; });
     if (ls && ls.branch) branch = ls.branch;
   }
-  var meta = timeAgo(c.mtime) + (branch ? ' · ' + esc(branch) : '') + (c.size ? ' · ' + humanSize(c.size) : '');
-  // Full-text tooltip meta: absolute date + branch + size (size = how much work).
-  var tipMeta = [fmtDate(c.mtime), branch ? esc(branch) : '', c.size ? humanSize(c.size) : '']
+  // Always show the conversation's short hash. Names collide constantly — a
+  // dozen `main`s, and cron-driven sessions that all start from the same prompt
+  // are identical for their whole first line ("EMERGENCY: Today's meeting prep
+  // is MISSING…" ×15 in one project) — so without the hash the rows are
+  // genuinely indistinguishable. It's the only guaranteed-unique thing we have,
+  // and in the meta line rather than the title so row height doesn't change.
+  var hash = (c.id && c.id.length >= 8 && c.id !== title) ? c.id.slice(0, 8) : '';
+  var meta = [timeAgo(c.mtime), branch ? esc(branch) : '', c.size ? humanSize(c.size) : '', hash]
     .filter(Boolean).join(' · ');
+  // Full-text tooltip meta: absolute date + branch + size (size = how much work).
+  var tipMeta = [fmtDate(c.mtime), branch ? esc(branch) : '', c.size ? humanSize(c.size) : '', hash]
+    .filter(Boolean).join(' · ');
+  // No row actions. The × used to kill a live session (`tmux kill-session`) or
+  // delete a conversation's transcript, and BOTH were removed deliberately:
+  //   - Killing a live session SIGHUPs Claude Code instead of letting it exit.
+  //     CC never finishes writing its transcript and leaves a stale
+  //     ~/.claude/sessions/<pid>.json, so webmux, tmux and CC drift out of sync —
+  //     which was the recurring cause of the pairing/duplicate bugs.
+  //     End a session the way it was started: `/exit` in Claude, then `exit` in
+  //     the shell. tmux disposes of the session itself, and nothing goes stale.
+  //   - Deleting a transcript is irreversible file deletion behind a one-click ×
+  //     in a list of 50 rows. `rm` in ~/.claude/projects/ if you really mean it.
   el.innerHTML =
     '<div class="session-info">' +
       '<div class="session-name">' + esc(title) + '</div>' +
       '<div class="session-path">' + meta + '</div>' +
-    '</div>' +
-    '<span class="row-actions">' +
-      '<span class="session-kill" title="' + (isLive ? 'Kill session' : 'Delete conversation') + '">&times;</span>' +
-    '</span>';
+    '</div>';
   var info = el.querySelector('.session-info');
   info.onclick = function() {
     if (liveName) connectSession(liveName);
     else resumeConversation(cwd, c.id);
   };
   attachTip(info, esc(title), tipMeta);
-  // No webmux rename: names are Claude Code's. Rename a session with `/rename`
-  // in the terminal; webmux reflects the new name on the next refresh.
-  if (isLive) {
-    el.querySelector('.session-kill').onclick = function(e) { e.stopPropagation(); showConfirm(liveName, e.target); };
-  } else {
-    el.querySelector('.session-kill').onclick = function(e) { e.stopPropagation(); showDeleteConv(cwd, c, e.target); };
-  }
+  // No webmux rename either: names are Claude Code's. Rename with `/rename` in
+  // the terminal; webmux reflects the new name on the next refresh.
   return el;
 }
 
@@ -2584,6 +4479,33 @@ function getCollapsed() {
   catch(e) { return {}; }
 }
 function setCollapsed(map) { localStorage.setItem('webmux-collapsed', JSON.stringify(map)); }
+
+// Expand / collapse every project at once. With ~40 projects, opening or closing
+// them one caret at a time is the slowest thing in the sidebar.
+// Every project is written explicitly rather than clearing the map, because an
+// ABSENT entry means "default", and the default is "expanded if it holds the
+// attached session" — so an empty map would leave one project open on collapse.
+function setAllCollapsed(collapsed) {
+  var map = {};
+  buildProjects().forEach(function(p) {
+    map[p.cwd] = collapsed;
+    // Same as a single caret expand: pull the project's history, or the rows
+    // render without their past conversations until something else triggers it.
+    if (!collapsed) loadConversations(p.cwd);
+  });
+  setCollapsed(map);
+  if (collapsed) {
+    // Expanding is free, but collapsing everything would also hide the session
+    // you're attached to. Keep its project open so the sidebar still shows where
+    // you are.
+    var cur = sessions.find(function(s) { return s.name === activeSession; });
+    if (cur) map[cur.cwd] = false;
+    setCollapsed(map);
+  }
+  renderSessions();
+}
+function expandAllProjects() { setAllCollapsed(false); }
+function collapseAllProjects() { setAllCollapsed(true); }
 
 function saveGroups() {
   fetch('/api/groups', {
@@ -2643,22 +4565,19 @@ function renderProjectList(projects, container, category) {
   var collapsed = getCollapsed();
   projects.forEach(function(p) {
     var hasActive = p.live.some(function(s) { return s.name === activeSession; });
-    // Project shows the unread dot when any of its live sessions has new output
-    // since you last viewed it — so a COLLAPSED project still tells you there's
-    // something to read inside (you'd never expand it otherwise).
-    var anyUnread = p.live.some(function(s) {
-      return s.name !== activeSession && !s.busy && s.activity && lastSeenActivity[s.name] !== undefined && s.activity > lastSeenActivity[s.name];
-    });
+    // A collapsed project still says whether anything inside it is active, so
+    // you don't have to expand every project to find the ones in play.
+    var anyRecent = p.live.some(function(s) { return isActiveRecently(s.activity); });
     var isCollapsed = (p.cwd in collapsed) ? collapsed[p.cwd] : !hasActive;
 
     var header = document.createElement('div');
-    header.className = 'repo-group' + (isCollapsed ? ' collapsed' : '') + (hasActive ? ' has-active' : '') + (anyUnread ? ' unread' : '');
+    header.className = 'repo-group' + (isCollapsed ? ' collapsed' : '') + (hasActive ? ' has-active' : '') + (anyRecent ? ' recent' : '');
     header.draggable = true;
     header.dataset.cwd = p.cwd;
     header.innerHTML =
       '<span class="repo-caret" title="Expand session history">' + (isCollapsed ? '&#9656;' : '&#9662;') + '</span>' +
       '<span class="repo-name" title="' + esc(p.cwd) + '">' + esc(p.name) + '</span>' +
-      '<span class="row-actions repo-actions"><span class="repo-new" title="New session in this project">&#43;</span></span>';
+      '<span class="row-actions repo-actions"><span class="repo-new" title="Sessions in this project — resume or start new">&#43;</span></span>';
     // Caret toggles the session-history list; the rest of the row auto-attaches.
     header.querySelector('.repo-caret').onclick = function(e) {
       e.stopPropagation();
@@ -2674,10 +4593,13 @@ function renderProjectList(projects, container, category) {
       if (!nowCollapsed) loadConversations(p.cwd);
       renderSessions();
     };
-    // + → spawn a fresh claude session in this project's cwd (no resume).
+    // + → show this project's conversations to resume (live ones attach, past
+    // ones resume), with "New session" as the explicit escape hatch. Jumping
+    // straight to a fresh session made it too easy to fork a second session on
+    // a project that already had the conversation you wanted.
     header.querySelector('.repo-new').onclick = function(e) {
       e.stopPropagation();
-      newSessionInProject(p.cwd);
+      openResumePicker(p.cwd);
     };
     header.onclick = function() { openLatestSession(p); };
     attachTip(header.querySelector('.repo-name'), esc(p.name),
@@ -2710,12 +4632,18 @@ function renderProjectList(projects, container, category) {
     p.live.forEach(function(s) {
       if (seenSess[s.name]) return;          // defensive: one row per tmux session
       seenSess[s.name] = true;
-      var row = {id: s.name,
+      var row = {// The CONVERSATION id, not the tmux name — makeHistoryRow shows
+                 // id.slice(0,8) as the disambiguating hash, and the tmux name
+                 // would make that hash meaningless (and wrong).
+                 id: s.conv_id || '',
                  claude_name: s.claude_name || '',
                  summary: s.name,
                  branch: s.branch || '',
                  mtime: s.activity || 0,
-                 size: 0};
+                 // Real transcript size, from /api/sessions. This was hard-coded
+                 // to 0, so the sidebar showed no size while the resume picker
+                 // did — the same session read differently in two places.
+                 size: s.size || 0};
       container.appendChild(makeHistoryRow(p.cwd, row, s.name));
     });
   });
@@ -2863,62 +4791,6 @@ function renderSessions() {
 function esc(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 function shortPath(p) { return p.replace(/^\/Users\/[^/]+\/Developer\//, ''); }
 
-// --- Kill Confirm ---
-
-function showConfirm(name, anchor) {
-  removeConfirm();
-  var popup = document.createElement('div');
-  popup.className = 'confirm-popup';
-  popup.id = 'confirm-popup';
-  var rect = anchor.getBoundingClientRect();
-  popup.style.top = rect.bottom + 6 + 'px';
-  popup.style.left = Math.min(rect.left, window.innerWidth - 240) + 'px';
-  popup.innerHTML = 'Kill <strong>' + esc(name) + '</strong>?' +
-    '<button class="btn-kill" onclick="doKill(\'' + esc(name) + '\')">Kill</button>' +
-    '<button class="btn-cancel" onclick="removeConfirm()">Cancel</button>';
-  document.body.appendChild(popup);
-}
-
-function removeConfirm() {
-  var el = document.getElementById('confirm-popup');
-  if (el) el.remove();
-}
-
-// Confirm + delete a non-live conversation's .jsonl (no attach needed).
-function showDeleteConv(cwd, c, anchor) {
-  removeConfirm();
-  var label = c.summary || c.id.slice(0, 8);
-  var popup = document.createElement('div');
-  popup.className = 'confirm-popup';
-  popup.id = 'confirm-popup';
-  var rect = anchor.getBoundingClientRect();
-  popup.style.top = rect.bottom + 6 + 'px';
-  popup.style.left = Math.min(rect.left, window.innerWidth - 240) + 'px';
-  popup.innerHTML = 'Delete <strong>' + esc(label) + '</strong>?' +
-    '<button class="btn-kill" id="del-conv-yes">Delete</button>' +
-    '<button class="btn-cancel" onclick="removeConfirm()">Cancel</button>';
-  document.body.appendChild(popup);
-  document.getElementById('del-conv-yes').onclick = function() { doDeleteConv(cwd, c.id); };
-}
-
-function doDeleteConv(cwd, convId) {
-  removeConfirm();
-  fetch('/api/conversations', {
-    method: 'DELETE',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({cwd: cwd, id: convId})
-  }).then(function(r) { return r.json(); }).then(function(d) {
-    if (d.ok) {
-      if (convCache[cwd]) {
-        convCache[cwd] = convCache[cwd].filter(function(x) { return x.id !== convId; });
-      }
-      renderSessions();
-    } else {
-      alert('Delete failed: ' + (d.error || 'unknown'));
-    }
-  });
-}
-
 function restartAll() {
   if (!confirm('Restart ALL Claude sessions (/exit + relaunch)?')) return;
   var btn = document.getElementById('restart-all-btn');
@@ -2932,24 +4804,47 @@ function restartAll() {
     });
 }
 
-function doKill(name) {
-  removeConfirm();
-  var s = sessions.find(function(s) { return s.name === name; });
-  if (s) {
-    var history = getSessionHistory();
-    history.push({name: s.name, cwd: s.cwd});
-    saveSessionHistory(history);
-  }
-  fetch('/api/sessions/' + encodeURIComponent(name), {method: 'DELETE'})
+// --- Session restore (after a reboot) ---
+// The server snapshots the live session list every minute and replays it on
+// startup, so a reboot normally needs no interaction. This button is the manual
+// escape hatch: it appears only when the snapshot has sessions that aren't
+// currently running (e.g. auto-restore was off, or you killed tmux by hand).
+var snapshotMissing = 0;
+
+function refreshRestoreBtn() {
+  fetch('/api/snapshot')
     .then(function(r) { return r.json(); })
-    .then(function() {
-      if (activeSession === name) {
-        if (ws) ws.close();
-        activeSession = null;
-        document.getElementById('no-session').style.display = '';
-        document.getElementById('terminal-container').style.display = 'none';
-      }
+    .then(function(d) {
+      snapshotMissing = (d.missing || []).length;
+      var btn = document.getElementById('restore-btn');
+      if (!btn) return;
+      btn.style.display = snapshotMissing ? '' : 'none';
+      btn.title = snapshotMissing
+        ? 'Restore ' + snapshotMissing + ' saved session' + (snapshotMissing > 1 ? 's' : '')
+        : 'Restore saved sessions';
+    })
+    .catch(function() {});
+}
+
+function restoreSessions() {
+  if (!confirm('Restore ' + snapshotMissing + ' saved session'
+               + (snapshotMissing > 1 ? 's' : '') + '?\n\n'
+               + 'Each is recreated in tmux and resumed with its Claude conversation.')) return;
+  var btn = document.getElementById('restore-btn');
+  btn.classList.add('busy');
+  fetch('/api/restore', {method: 'POST',
+                         headers: {'Content-Type': 'application/json'},
+                         body: JSON.stringify({force: true})})
+    .then(function(r) { return r.json(); })
+    .then(function(d) {
+      var n = (d.restored || []).length;
+      alert(n ? ('Restored ' + n + ' session' + (n > 1 ? 's' : '') + '.')
+              : 'Nothing restored.' + (d.reason ? ' (' + d.reason + ')' : ''));
+    })
+    .finally(function() {
+      btn.classList.remove('busy');
       loadSessions();
+      refreshRestoreBtn();
     });
 }
 
@@ -2975,11 +4870,11 @@ function filterProjects() {
   var list = document.getElementById('modal-list');
   list.innerHTML = '';
   allProjects.forEach(function(p) {
-    if (q && ((p.org ? p.org + '/' : '') + p.name).toLowerCase().indexOf(q) === -1) return;
+    if (q && (p.org + '/' + p.name).toLowerCase().indexOf(q) === -1) return;
     var el = document.createElement('div');
     el.className = 'project-item';
     el.innerHTML = '<div><div class="project-name">' + esc(p.name) + '</div>' +
-      (p.org ? '<div class="project-org">' + esc(p.org) + '</div>' : '') + '</div>';
+      '<div class="project-org">' + esc(p.org) + '</div></div>';
     el.onclick = function() { doCreate(p.name, p.path); };
     list.appendChild(el);
   });
@@ -3008,9 +4903,125 @@ function doCreate(name, path) {
 // also shows in Claude's own /resume picker.
 var nsCwd = null;  // cwd of the project the New Session modal is for
 
+// --- Resume picker (the project's "+" button) ---
+// Lists every conversation in this project: the ones running right now (click =
+// attach) and the ones on disk (click = `claude --resume`). "New session" is
+// still one click away, but it's no longer the default action.
+var rpCwd = null;
+var rpItems = [];
+
+function openResumePicker(cwd) {
+  rpCwd = cwd;
+  document.getElementById('rp-title').textContent = projName(cwd);
+  document.getElementById('rp-modal').classList.add('open');
+  // Paint whatever we already have (cached history, and the live rows straight
+  // from the session poll) so the modal never opens blank…
+  renderResumePicker();
+  // …then ALWAYS refetch. convCache is populated once per cwd, but a live
+  // session's transcript grows while it works, so a cached size would be stale
+  // — and size is one of the things you're reading the list to compare.
+  fetch('/api/conversations?cwd=' + encodeURIComponent(cwd))
+    .then(function(r) { return r.json(); })
+    .then(function(cs) {
+      convCache[cwd] = cs || [];
+      if (rpCwd === cwd) renderResumePicker();
+    })
+    .catch(function() {
+      if (convCache[cwd] === undefined) convCache[cwd] = [];
+      if (rpCwd === cwd) renderResumePicker();
+    });
+}
+
+function closeResumePicker() {
+  document.getElementById('rp-modal').classList.remove('open');
+  rpCwd = null;
+  rpItems = [];
+}
+
+function rpNewSession() {
+  var cwd = rpCwd;
+  closeResumePicker();
+  if (cwd) newSessionInProject(cwd);
+}
+
+// Build the row list for the picker: live sessions first, then past
+// conversations that aren't already live.
+function resumePickerSource(cwd) {
+  var out = [];
+  var liveConvs = {};
+  var convs = convCache[cwd];
+  // Transcript size by conversation id — it's the best proxy for "how much work
+  // is in here", which is the main thing you're judging when picking a session.
+  // /api/sessions has no size, so a live row borrows it from the conversation
+  // list via its conv_id (may be absent until that fetch lands).
+  var sizeByConv = {};
+  if (convs) convs.forEach(function(c) { sizeByConv[c.id] = c.size || 0; });
+  // Join the row's metadata line: branch · when · size (each part optional).
+  var meta = function(branch, when, size) {
+    return [branch, when, humanSize(size)].filter(Boolean).join('  ·  ');
+  };
+  sessions.forEach(function(s) {
+    if (s.cwd !== cwd) return;
+    if (s.conv_id) liveConvs[s.conv_id] = true;
+    out.push({kind: 'live', name: s.name,
+              label: s.claude_name || s.name,
+              sub: meta(s.branch, timeAgo(s.activity || 0),
+                        s.conv_id ? sizeByConv[s.conv_id] : 0),
+              busy: !!s.busy, attached: s.name === activeSession});
+  });
+  if (convs === undefined) return {items: out, loading: true};
+  convs.forEach(function(c) {
+    if (liveConvs[c.id]) return;   // already shown as a live row
+    out.push({kind: 'past', cwd: cwd, id: c.id,
+              label: c.claude_name || c.summary || c.id.slice(0, 8),
+              sub: meta(c.branch, timeAgo(c.mtime), c.size)});
+  });
+  return {items: out, loading: false};
+}
+
+function renderResumePicker() {
+  var list = document.getElementById('rp-list');
+  if (!list || !rpCwd) return;
+  var src = resumePickerSource(rpCwd);
+  rpItems = src.items;
+  list.innerHTML = '';
+  if (!rpItems.length) {
+    list.innerHTML = '<div class="conv-empty" style="padding:12px">'
+      + (src.loading ? 'Loading conversations…' : 'No conversations yet — start a new session.')
+      + '</div>';
+    return;
+  }
+  rpItems.forEach(function(it, i) {
+    var row = document.createElement('div');
+    row.className = 'palette-item';
+    var dot = it.kind === 'live' ? 'session-dot active' : 'session-dot hist-dot';
+    var tag = it.attached ? '<span class="palette-tag">attached</span>'
+            : it.busy ? '<span class="palette-tag">working</span>'
+            : (it.kind === 'live' ? '<span class="palette-tag">live</span>' : '');
+    row.innerHTML =
+      '<span class="' + dot + '"></span>' +
+      '<div class="session-info">' +
+        '<div class="session-name">' + esc(it.label) + (tag ? ' ' + tag : '') + '</div>' +
+        '<div class="session-path">' + esc(it.sub) + '</div>' +
+      '</div>';
+    row.onclick = function() {
+      closeResumePicker();
+      if (it.kind === 'live') connectSession(it.name);
+      else resumeConversation(it.cwd, it.id);
+    };
+    list.appendChild(row);
+  });
+  if (src.loading) {
+    var more = document.createElement('div');
+    more.className = 'conv-empty';
+    more.style.padding = '8px 12px';
+    more.textContent = 'Loading past conversations…';
+    list.appendChild(more);
+  }
+}
+
 function newSessionInProject(cwd) {
   nsCwd = cwd;
-  document.getElementById('ns-name').value = '';
   document.getElementById('ns-branch').value = '';
   // Warn if other sessions are already live here — a branch checkout in the
   // shared working dir would switch THEM too (plain git, one branch per dir).
@@ -3024,7 +5035,7 @@ function newSessionInProject(cwd) {
     warn.style.display = 'none';
   }
   document.getElementById('ns-modal').classList.add('open');
-  setTimeout(function() { document.getElementById('ns-name').focus(); }, 40);
+  setTimeout(function() { document.getElementById('ns-branch').focus(); }, 40);
 }
 
 function closeNewSession() {
@@ -3035,19 +5046,20 @@ function closeNewSession() {
 function submitNewSession() {
   if (!nsCwd) return;
   var cwd = nsCwd;
-  var wanted = document.getElementById('ns-name').value.trim();
   var branch = document.getElementById('ns-branch').value.trim();
   closeNewSession();
+  // The tmux name is derived from the project directory — it only has to be
+  // unique and shell-safe. The name you actually READ in the sidebar comes from
+  // Claude Code, so there is nothing to ask for here.
   var base = projName(cwd).replace(/[^A-Za-z0-9_.-]/g, '-') || 'session';
   var taken = {};
   sessions.forEach(function(s) { taken[s.name] = true; });
-  var nameBase = (wanted || base).replace(/[^A-Za-z0-9_.-]/g, '-') || base;
-  var name = nameBase, n = 2;
-  while (taken[name]) { name = nameBase + '-' + n; n++; }
+  var name = base, n = 2;
+  while (taken[name]) { name = base + '-' + n; n++; }
   fetch('/api/sessions/create', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({name: name, directory: cwd, fresh: true,
-      claude_name: wanted || null, branch: branch || null})
+      branch: branch || null})
   }).then(function(r) { return r.json(); }).then(function(data) {
     if (data.ok) {
       setTimeout(function() {
@@ -3062,6 +5074,9 @@ function submitNewSession() {
 
 // Create a brand-new project directory under Developer, then open a session in it.
 function newProject() {
+  fetch('/api/dev-root').then(function(r) { return r.json(); }).then(function(d) {
+    if (d && d.label) { DEV_ROOT_LABEL = d.label; updateNewProjectHint(); }
+  }).catch(function() {});
   var input = document.getElementById('np-input');
   input.value = '';
   updateNewProjectHint();
@@ -3073,15 +5088,17 @@ function closeNewProject() {
   document.getElementById('np-modal').classList.remove('open');
 }
 
-// Live preview of the path the name will resolve to.
+// Live preview of the path the name will resolve to. A bare name lands directly
+// in the projects root — it is NOT forced under an org (it used to be forced
+// under a hardcoded "leo-chang", which buried it a level deeper than asked and
+// made no sense on anyone else's machine).
 function updateNewProjectHint() {
   var raw = document.getElementById('np-input').value.trim().replace(/^\/+|\/+$/g, '');
   var parts = raw.split('/').filter(Boolean);
-  var prefix = '', name = 'name';
-  if (parts.length >= 2) { prefix = parts.slice(0, -1).join('/') + '/'; name = parts[parts.length - 1]; }
-  else if (parts.length === 1) { name = parts[0]; }
+  var rel = parts.length ? parts.join('/') : 'name';
   document.getElementById('np-hint').innerHTML =
-    'Creates <span class="np-path">~/Developer/' + esc(prefix) + '<span class="np-name">' + esc(name) + '</span></span>';
+    'Creates <span class="np-path">' + esc(DEV_ROOT_LABEL) + '/<span class="np-name">'
+    + esc(rel) + '</span></span>';
 }
 
 function submitNewProject() {
@@ -3108,20 +5125,116 @@ function submitNewProject() {
 if (window.matchMedia('(pointer: coarse)').matches) {
   var _touchY = null;
   var _inTerm = false;
+  // Leftover sub-line drag distance, so slow drags still eventually scroll
+  // instead of each small move being truncated to zero and discarded.
+  var _scrollAccum = 0;
   document.addEventListener('touchstart', function(e) {
     var el = e.target;
     _inTerm = !!(el.closest('#terminal-container') || el.closest('.xterm'));
-    if (_inTerm) _touchY = e.touches[0].clientY;
+    if (_inTerm) { _touchY = e.touches[0].clientY; _scrollAccum = 0; }
   }, {passive: true});
   document.addEventListener('touchmove', function(e) {
     if (!term || !_inTerm || _touchY === null) return;
     var dy = _touchY - e.touches[0].clientY;
+    if (Math.abs(dy) <= 3) return;
     _touchY = e.touches[0].clientY;
-    if (Math.abs(dy) > 3) {
-      term.scrollLines(dy > 0 ? 2 : -2);
+
+    // Which scrollback are we in? Claude Code's fullscreen renderer takes the
+    // ALTERNATE screen, where xterm's own scrollback is empty (verified:
+    // buffer.type 'alternate', baseY 0) — so term.scrollLines() does nothing,
+    // which is why dragging appeared to do nothing on a phone while the desktop
+    // wheel worked fine. The desktop works because the wheel reaches the app and
+    // Claude scrolls its OWN history. So forward the drag as wheel events and
+    // let the app scroll, exactly like desktop.
+    //
+    // Gate on hasScrollback, NOT buffer.type === 'alternate'. This matches
+    // xterm's own upstream fix (MouseService._handleTouchChange, added in PR
+    // #5685 for issue #5377 and shipped in the 6.1 betas — none of which is in
+    // the 5.5.0 we pin, hence this hand-rolled version). hasScrollback is the
+    // property that actually decides whether scrollLines() can do anything;
+    // 'alternate' is merely the usual reason it's empty, so it misses e.g. a
+    // normal buffer that hasn't accumulated history yet.
+    var noScrollback = true;
+    try {
+      var buf = term.buffer.active;
+      noScrollback = (buf.type === 'alternate') || buf.length <= term.rows;
+    } catch (err) {}
+    if (noScrollback) {
+      var el = document.querySelector('.xterm-screen') || document.getElementById('terminal-container');
+      if (el) {
+        // Accumulate against the real cell height rather than a hardcoded 24px,
+        // so a drag moves the same number of LINES at every font size (upstream
+        // divides by dimensions.css.cell.height for the same reason).
+        var cellH = 24;
+        try {
+          var vp = document.querySelector('.xterm-screen');
+          if (vp && term.rows) cellH = vp.getBoundingClientRect().height / term.rows;
+        } catch (err2) {}
+        if (!cellH || cellH < 4) cellH = 24;
+        _scrollAccum += Math.abs(dy);
+        var lines = Math.trunc(_scrollAccum / cellH);
+        if (lines < 1) return;
+        _scrollAccum -= lines * cellH;
+        // 3 notches per line: xterm sends ONE cursor key per wheel notch where
+        // every other terminal sends three (xterm.js issue #5194), so a 1:1
+        // mapping feels a third as fast as the desktop wheel.
+        var notches = lines * 3;
+        for (var i = 0; i < notches; i++) {
+          el.dispatchEvent(new WheelEvent('wheel', {
+            deltaY: dy > 0 ? 120 : -120, deltaMode: 0,
+            bubbles: true, cancelable: true
+          }));
+        }
+      }
+      return;
     }
+    // Normal buffer (plain shell): xterm owns the scrollback. Scale with the
+    // drag instead of a fixed 2 lines, or long swipes barely move.
+    term.scrollLines(Math.trunc(dy / 12) || (dy > 0 ? 1 : -1));
   }, {passive: true});
-  document.addEventListener('touchend', function() { _touchY = null; _inTerm = false; }, {passive: true});
+  document.addEventListener('touchend', function() { _touchY = null; _inTerm = false; _scrollAccum = 0; }, {passive: true});
+
+  // --- On-screen keyboard: we do NOT manage it ---
+  // Deliberately empty apart from Return, below. The browser and xterm own the
+  // keyboard; webmux does not try to.
+  //
+  // Four attempts to control it all failed the same way, and the reason is
+  // structural rather than a bug to be fixed: xterm keeps focus in a hidden
+  // textarea and refocuses it on `mousedown`, which the browser synthesises AFTER
+  // touchend. So any blur we do gets undone, and suppressing the mousedown to
+  // stop that also suppresses the focus you need in order to type. We were
+  // fighting the terminal's own input element for focus — an unwinnable fight
+  // that felt finicky no matter which gesture triggered it (tap-to-hide,
+  // tap-outside-to-hide, double-tap-to-show, single-tap-to-toggle).
+  //
+  // What replaced it: nothing. Tap the terminal to type, use the browser's own
+  // "hide keyboard" affordance to put it away. Fewer behaviours than any version
+  // that tried to be clever, and none of them surprising.
+  //
+  // Do NOT re-add: a visualViewport height delta to infer keyboard visibility,
+  // per-region tap exemptions, a visibilitychange hide, or a mousedown
+  // preventDefault. TestMobileScoping asserts their absence.
+
+  // Submitting a line is the one safe case: nothing is competing for focus at
+  // that moment, so a blur sticks. Keeps the reply from arriving behind the
+  // keyboard.
+  window.onSubmitLine = function() {
+    var a = document.activeElement;
+    if (a && typeof a.blur === 'function') a.blur();
+    if (term && term.blur) { try { term.blur(); } catch (e) {} }
+  };
+
+  // Tapping outside an open sidebar should close it — on a phone it's an overlay
+  // covering the terminal, so the intent of tapping past it is unambiguous.
+  document.addEventListener('touchend', function(e) {
+    if (!isSidebarOverlay()) return;
+    var sb = document.getElementById('sidebar');
+    if (sb.classList.contains('collapsed')) return;
+    if (e.target.closest('#sidebar')) return;            // interacting with it
+    if (e.target.closest('#sidebar-toggle')) return;     // the toggle handles itself
+    if (e.target.closest('.modal-overlay')) return;      // a dialog is on top
+    closeSidebarIfOverlay();
+  }, {passive: true});
 }
 
 function sendKey(seq) {
@@ -3131,17 +5244,53 @@ function sendKey(seq) {
   if (term) term.focus();
 }
 
+// Wire the touch key row. `pointerdown` + preventDefault, NOT click: a tap's
+// default action moves focus, which blurs xterm's textarea and closes the
+// on-screen keyboard — so you'd lose the keyboard every time you pressed Esc.
+// That's the browser's own behaviour, so this is still needed even though webmux
+// no longer manages the keyboard itself. (ClaudeRemote solves the same problem
+// with focusable(false) on its key Surfaces.)
+(function() {
+  var row = document.getElementById('key-row');
+  if (!row) return;
+  row.addEventListener('pointerdown', function(e) {
+    var btn = e.target.closest('.key-btn');
+    if (!btn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    sendKey(btn.dataset.seq);
+  });
+})();
+
 function toggleSidebar() {
   document.getElementById('sidebar').classList.toggle('collapsed');
   setTimeout(function() { if (fitAddon) fitAddon.fit(); }, 300);
 }
 
-// --- Font Size ---
-var termFontSize = parseInt(localStorage.getItem('webmux-font-size') || '18', 10);
+// On a phone the sidebar is a 260px overlay — on a 393px screen that's two
+// thirds of the display, so starting expanded meant the terminal opened as an
+// unusable sliver. Start collapsed there and let the toggle slide it in.
+// Width-gated (not pointer-gated) so a tablet keeps its side-by-side layout,
+// and desktop is untouched.
+var SIDEBAR_OVERLAY_MAX = 768;
+function isSidebarOverlay() { return window.innerWidth <= SIDEBAR_OVERLAY_MAX; }
+if (isSidebarOverlay()) {
+  document.getElementById('sidebar').classList.add('collapsed');
+}
+// Picking a session on a phone should reveal it, not leave the drawer on top.
+function closeSidebarIfOverlay() {
+  if (!isSidebarOverlay()) return;
+  var sb = document.getElementById('sidebar');
+  if (!sb.classList.contains('collapsed')) {
+    sb.classList.add('collapsed');
+    setTimeout(function() { if (fitAddon) fitAddon.fit(); }, 300);
+  }
+}
+
 
 function changeFontSize(delta) {
   termFontSize = Math.max(10, Math.min(36, termFontSize + delta));
-  localStorage.setItem('webmux-font-size', termFontSize);
+  localStorage.setItem(FONT_KEY, termFontSize);
   document.getElementById('font-size-display').textContent = termFontSize;
   if (term) {
     term.options.fontSize = termFontSize;
@@ -3200,7 +5349,7 @@ document.addEventListener('keydown', function(e) {
     togglePalette();
     return;
   }
-  if (e.key === 'Escape') { closeModal(); closeNewProject(); closeNewSession(); closePalette(); removeConfirm(); }
+  if (e.key === 'Escape') { closeModal(); closeNewProject(); closeNewSession(); closePalette(); closeResumePicker(); }
 });
 
 // Click outside modal
@@ -3334,6 +5483,9 @@ document.getElementById('palette-modal').addEventListener('click', function(e) {
 document.getElementById('ns-modal').addEventListener('click', function(e) {
   if (e.target === this) closeNewSession();
 });
+document.getElementById('rp-modal').addEventListener('click', function(e) {
+  if (e.target === this) closeResumePicker();
+});
 
 // --- File Upload ---
 
@@ -3399,13 +5551,34 @@ fetch('/api/groups').then(function(r) { return r.json(); }).then(function(g) {
   loadSessions();
 }).catch(function() { loadSessions(); });
 setInterval(loadSessions, 3000);
+// Snapshot state changes slowly (server re-snapshots every 60s) — no need to
+// poll it as often as the session list.
+refreshRestoreBtn();
+setInterval(refreshRestoreBtn, 30000);
 
+// Keep the app inside the area the keyboard ISN'T covering.
+//
+// visualViewport is the only mechanism that works on both platforms. Note what
+// does NOT work, so nobody "simplifies" this into a CSS one-liner:
+//   - 100dvh does NOT shrink for the keyboard. CSS Values 4 says UAs may have
+//     "dynamically-shown interfaces that intentionally overlay content and do not
+//     cause any shifts in layout ... (Typically on-screen keyboards will fit into
+//     this category.)" So dvh is about browser chrome, not keyboards.
+//   - interactive-widget=resizes-content (above) covers Chrome/Android only.
+// offsetTop matters because iOS scrolls the visual viewport within the layout
+// viewport when the keyboard opens: without it the app is the right HEIGHT but
+// shifted off the top of the screen.
 if (window.visualViewport && window.matchMedia('(pointer: coarse)').matches) {
-  window.visualViewport.addEventListener('resize', function() {
-    var vh = window.visualViewport.height;
-    document.getElementById('main-area').style.height = vh + 'px';
+  var applyViewport = function() {
+    var vv = window.visualViewport;
+    var main = document.getElementById('main-area');
+    if (!main) return;
+    main.style.height = vv.height + 'px';
+    main.style.transform = vv.offsetTop ? 'translateY(' + vv.offsetTop + 'px)' : '';
     if (fitAddon) fitAddon.fit();
-  });
+  };
+  window.visualViewport.addEventListener('resize', applyViewport);
+  window.visualViewport.addEventListener('scroll', applyViewport);
 }
 </script>
 </body>
@@ -3418,30 +5591,86 @@ def _build_app():
     # client_max_size defaults to 2MB in aiohttp — anything bigger (e.g. a
     # screenshot) is rejected with 413 BEFORE the upload handler runs, which the
     # frontend saw as "Upload failed". Raise it to 200MB for file attachments.
-    app = web.Application(client_max_size=200 * 1024 * 1024)
+    app = web.Application(client_max_size=200 * 1024 * 1024,
+                          middlewares=[_remote_gate])
     app.router.add_get("/ws/terminal", terminal_ws)
     app.router.add_get("/api/sessions", api_sessions)
     app.router.add_get("/api/projects", api_projects)
+    app.router.add_get("/api/dev-root", api_dev_root)
     app.router.add_get("/api/conversations", api_conversations)
-    app.router.add_delete("/api/conversations", api_delete_conversation)
     app.router.add_get("/api/messages", api_messages)
     app.router.add_post("/api/sessions/create", api_create_session)
     app.router.add_post("/api/projects/create", api_create_project)
-    app.router.add_delete("/api/sessions/{name}", api_kill_session)
     app.router.add_post("/api/upload", api_upload)
     app.router.add_post("/api/sessions/restart-all", api_restart_all)
-    app.router.add_get("/login", handle_login)
+    app.router.add_get("/api/update/check", api_update_check)
+    app.router.add_post("/api/update", api_update)
+    app.router.add_get("/api/snapshot", api_snapshot)
+    app.router.add_post("/api/snapshot", api_snapshot)
+    app.router.add_post("/api/restore", api_restore)
     app.router.add_get("/api/browse", api_browse)
     app.router.add_get("/api/groups", api_groups)
     app.router.add_post("/api/groups", api_groups)
+    app.router.add_get("/manifest.webmanifest", handle_manifest)
+    for _icon in ("icon-192.png", "icon-512.png", "icon-maskable-512.png",
+                  "apple-touch-icon.png"):
+        app.router.add_get("/" + _icon, handle_icon)
+    app.router.add_get("/ca.crt", handle_ca_cert)
+    app.router.add_get("/login", handle_login)
+    app.router.add_post("/login", handle_login)
     app.router.add_get("/settings", handle_settings)
     app.router.add_post("/settings", handle_settings)
-    app.router.add_post("/login", handle_login)
+    app.router.add_get("/mobile-debug", handle_mobile_debug)
     app.router.add_get("/{path:.*}", serve_html)
+    app.on_startup.append(_on_startup)
     return app
 
 
+# How often to re-snapshot the session list. The snapshot must not depend on a
+# browser being open, so this runs server-side regardless of clients.
+SNAPSHOT_INTERVAL = float(os.environ.get("WEBMUX_SNAPSHOT_INTERVAL", "60"))
+
+
+async def _snapshot_loop():
+    while True:
+        try:
+            # Never let a snapshot failure kill the loop — the next tick retries.
+            await asyncio.get_event_loop().run_in_executor(None, save_snapshot, None)
+        except Exception as e:                                  # noqa: BLE001
+            # Swallowing this is deliberate (a dead loop loses reboot recovery,
+            # which is worse than a missed tick) but swallowing it SILENTLY is not:
+            # the whole restore feature could be failing every 60s with nothing to
+            # show for it. Report and carry on.
+            print("webmux: snapshot failed: %s: %s" % (type(e).__name__, e),
+                  file=sys.stderr, flush=True)
+        await asyncio.sleep(SNAPSHOT_INTERVAL)
+
+
+async def _on_startup(app):
+    """Restore after a reboot, then keep snapshotting.
+
+    An empty tmux server is the signal that we just booted: webmux is started by
+    launchd at login, and if no session exists there is nothing to preserve, so
+    replaying the snapshot can only help. If sessions DO exist, restore_snapshot
+    no-ops (we didn't reboot — webmux was just restarted).
+    """
+    if RESTORE_ENABLED:
+        try:
+            res = await restore_snapshot()
+            if res.get("restored"):
+                print("webmux — restored %d session(s) after reboot: %s"
+                      % (len(res["restored"]), ", ".join(res["restored"])))
+        except Exception as e:  # never block startup on a restore problem
+            print("webmux — session restore failed: %s" % e)
+    app["snapshot_task"] = asyncio.ensure_future(_snapshot_loop())
+
+
 def main():
+    # Reap pty children even when the WebSocket teardown never runs (cancelled
+    # task, child exiting on its own). Installed before serving so no connection
+    # can pre-date it.
+    _install_sigchld_reaper()
+
     # Multiple webmux tabs/devices can attach the same session — let the
     # most recent client drive the window size instead of shrinking to the
     # smallest. Makes attach behave consistently across clients.
@@ -3452,20 +5681,53 @@ def main():
         pass
     app = _build_app()
     print(f"webmux — http://localhost:{PORT}")
-    if REMOTE:
-        ssl_ctx = _get_ssl_context()
-        print(f"webmux — https://0.0.0.0:{REMOTE_PORT} (remote)")
-        print(f"User: {AUTH_USER}  Pass: {AUTH_PASS}")
+    if not REMOTE:
+        web.run_app(app, host=HOST, port=PORT, print=None)
+        return
+    asyncio.run(_serve_with_remote(app))
 
-        async def _start():
-            runner = web.AppRunner(app)
-            await runner.setup()
-            await web.TCPSite(runner, "127.0.0.1", PORT).start()
-            await web.TCPSite(runner, "0.0.0.0", REMOTE_PORT, ssl_context=ssl_ctx).start()
-            await asyncio.Event().wait()
-        asyncio.run(_start())
+
+async def _sync_remote_sites(runner, ctx, sites):
+    """Bind the remote listener to every allowed-network address that exists now,
+    and drop it from any that has gone. Run at start and then every 30 seconds, so
+    leaving the home network removes the listener and coming back restores it."""
+    wanted = set(remote_bind_addresses())
+    if wanted and ensure_managed_cert(sorted(wanted)):
+        try:   # new handshakes use the new leaf; open connections are unaffected
+            ctx.load_cert_chain(str(CONFIG_DIR / "cert.pem"), str(CONFIG_DIR / "key.pem"))
+            print("webmux — remote certificate reissued for " + ", ".join(sorted(wanted)))
+        except (OSError, ssl.SSLError) as e:
+            print("webmux — could not load the reissued certificate: %s" % e)
+    for addr in sorted(wanted - set(sites)):
+        site = web.TCPSite(runner, addr, REMOTE_PORT, ssl_context=ctx)
+        try:
+            await site.start()
+        except OSError as e:
+            print("webmux — remote listener on %s failed: %s" % (addr, e))
+            continue
+        sites[addr] = site
+        print("webmux — remote https://%s:%d" % (addr, REMOTE_PORT))
+    for addr in sorted(set(sites) - wanted):
+        await sites.pop(addr).stop()
+        print("webmux — remote listener on %s removed (left the allowed network)" % addr)
+
+
+async def _serve_with_remote(app):
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, HOST, PORT).start()
+    problems = remote_problems()
+    ctx = None if problems else _get_ssl_context()
+    if problems:
+        print("webmux — remote is on but not started: " + "; ".join(problems))
+    elif ctx is None:
+        print("webmux — remote is on but not started: no usable TLS certificate")
     else:
-        web.run_app(app, host="127.0.0.1", port=PORT, print=None)
+        sites = {}  # type: Dict[str, web.TCPSite]
+        while True:
+            await _sync_remote_sites(runner, ctx, sites)
+            await asyncio.sleep(30)
+    await asyncio.Event().wait()
 
 
 

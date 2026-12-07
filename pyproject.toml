@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "webmux"
-version = "1.0.0"
+version = "2.3.1"
 description = "Browser-based tmux terminal client"
 readme = "README.md"
 license = {text = "MIT"}
@@ -17,3 +17,53 @@ webmux = "webmux:main"
 
 [project.urls]
 Homepage = "https://github.com/LeoTiunn/webmux"
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+# `S` is flake8-bandit — the same rule family a Semgrep/SonarQube security profile
+# reports on. It is enabled deliberately so the security posture is checked on
+# every run rather than argued about after the fact.
+# Scoped to SECURITY and real defects — the families an enterprise SAST profile
+# reports on. Style rules (line length, %%-format, comprehension shape) are
+# deliberately not selected: they would add ~140 findings that say nothing about
+# whether this code is safe, and a scan report full of them makes the real
+# findings harder to see.
+#   S  flake8-bandit    — the security family
+#   F  pyflakes         — undefined names, unused imports, real bugs
+#   B  flake8-bugbear   — likely-wrong constructs
+#   E9 pycodestyle      — syntax-level errors only
+select = ["S", "F", "B", "E9"]
+
+# Accepted findings, with the reason each one is accepted. Nothing here is
+# suppressed to make a number go down; each is a property of what webmux IS.
+ignore = [
+    # webmux exists to drive tmux, git and claude. Every one of the ~19 call sites
+    # is list-form with no shell (`shell=True`, `os.system`, `os.popen`, `eval`,
+    # `exec` are all zero in this file, and a test asserts that). S603 fires on ALL
+    # subprocess use regardless of how it is called, so it cannot distinguish this
+    # code from an injectable one — the real control is validating input at the
+    # request boundary, which `safe_dir` / `safe_ref` / `safe_session` do.
+    "S603",
+    # Resolving `tmux`/`git`/`claude` via PATH is required, not incidental: the
+    # binaries live in different prefixes across machines (Homebrew on arm64 vs
+    # x86_64, pyenv shims, ~/.local/bin) and hardcoding absolute paths would break
+    # on any machine but the one it was written on. The LaunchAgent sets an explicit
+    # PATH so the lookup is not inherited from an untrusted environment.
+    "S607",
+    # `os.execvpe("tmux", ...)` after `pty.fork()` — replacing the child with tmux
+    # IS the mechanism that gives a real terminal. There is no shell involved.
+    "S606",
+    # The upload directory defaults under /tmp on purpose, and it is documented:
+    # ~/Downloads is TCC-protected on macOS and a background LaunchAgent cannot
+    # write there, and uploads are meant to be ephemeral. Override with
+    # WEBMUX_UPLOAD_DIR. Filenames are reduced with `Path(name).name`.
+    "S108",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# The test suite asserts on the source as text and builds deliberately malformed
+# input, so several rules fire on things that are the point of the test.
+"webmux_restore_test.py" = ["S", "E501"]

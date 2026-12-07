@@ -1,0 +1,88 @@
+# Security notes
+
+webmux serves your local `tmux` sessions to a browser on `127.0.0.1`. It runs as
+the logged-in user and gives that user a terminal on their own machine. An optional
+remote listener, off by default, lets a device on the home network sign in over
+HTTPS; see [Remote access](#remote-access).
+
+## Properties
+
+| Property | How it is implemented |
+|---|---|
+| **Loopback main listener** | `HOST = "127.0.0.1"` as a literal. Nothing is ever bound to `0.0.0.0`. |
+| **Peer checked** | `check_auth()` reads `request.remote` from the socket, never a header. A loopback peer passes; any other peer needs remote access enabled, an address inside the allowed network and a valid login token. |
+| **Origin-checked** | `_reject_cross_origin()` guards the WebSocket and every state-changing route. On `terminal_ws` the check runs before `ws.prepare()`. The origin is parsed with `urlparse` and its hostname matched against a fixed set; an absent `Origin` is allowed (curl, native clients, plain navigations) and `"null"` is refused. |
+| **Validated input** | Every request-supplied value is checked at the handler entry, before it can reach an argument list — see the table below. |
+| **No shell** | Every subprocess call is list-form. `shell=True`, `os.system`, `os.popen`, `eval` and `exec` do not appear in this file. |
+| **No plaintext secrets** | The remote password is stored only as a PBKDF2 hash, login tokens only as SHA-256 hashes, both in files with mode `600`. Neither is printed or logged. No outbound connections, no telemetry, and terminal content is not logged. |
+| **Nothing destructive** | No DELETE route exists. Sessions are ended in Claude Code and tmux, not from the web UI. |
+
+## Remote access
+
+Off unless `WEBMUX_REMOTE=1`, and it will not start without a password and an
+allowed network.
+
+| Rule | How it is implemented |
+|---|---|
+| **Home network only** | The listener binds only to interface addresses inside `WEBMUX_REMOTE_ALLOW`, which must be a private IPv4 range of /16 or narrower. Bindings are re-checked every 30 seconds, so on any other network (office, hotel) no remote listener exists. A peer outside the range is refused before the login page. |
+| **Home VPN clients** | `WEBMUX_REMOTE_VPN` optionally adds the client range of a VPN that terminates on the home router. It only widens which peers may connect. It is never used to choose a bind address, so the machine landing on a matching network elsewhere opens nothing. |
+| **HTTPS** | TLS 1.2 or newer. Unless a certificate is uploaded, the leaf is issued by a local CA that is **name-constrained** to the allowed network and `*.local`, so a phone can trust it without trusting anything else: a certificate for any other address or domain fails verification even if the CA key leaks. The CA key is mode `600`, only the CA certificate is downloadable (`/ca.crt`, after sign-in), and the leaf is reissued automatically when the address changes or within 30 days of expiry. |
+| **Install as an app** | The web manifest and icons are the only resources served without sign-in, because Chrome fetches them with no session cookie. They are static and are still refused outside the allowed networks. |
+| **Real login** | Each sign-in issues a random 256-bit token as an `HttpOnly`, `Secure`, `SameSite=Strict` cookie, valid for `WEBMUX_SESSION_DAYS`. Changing the password revokes every token. Five failed attempts lock that address out for five minutes. |
+| **Host-only controls** | Settings, Update and Restart all return `403` to a remote peer even after sign-in. |
+| **Same-origin** | A remote request with an `Origin` must match `https://` plus its own `Host`. The loopback listener keeps its own fixed list of local origins. |
+
+## Input validation
+
+| Input | Validator | Guarantee |
+|---|---|---|
+| `directory` | `safe_dir` | Resolved first, then confined to the projects root, so `../..` cannot escape it. Anything outside returns `400`. |
+| `branch` | `safe_ref` | Must match `(?!-)[A-Za-z0-9._/-]{1,255}`; `..`, `.lock`, `@{` and a leading or trailing `./` are refused. |
+| `session` | `safe_session` | Reduced to `[A-Za-z0-9_-]`; an empty result is refused rather than passed through. |
+| upload filename | `Path(name).name` | Directory components are discarded, so an upload cannot choose its location. |
+
+The leading-dash rejection matters: `git checkout <branch>` or
+`tmux send-keys -t <name>` with a value starting `-` makes the value a flag rather
+than data. List-form `subprocess` does not prevent that on its own, which is why
+the validators run first.
+
+## Subprocess use
+
+Driving `tmux`, `git` and `claude` is the feature, so this file runs subprocesses.
+Every call is list-form, and the one `exec` is
+`os.execvpe("tmux", ["tmux", "attach-session", "-t", name], env)` after
+`pty.fork()`, which is what provides a real terminal; its single variable argument
+has already been through `safe_session`, and the environment is constructed rather
+than inherited wholesale.
+
+Executable names are resolved through `PATH` rather than hardcoded, because `tmux`,
+`git` and `claude` live in different prefixes per machine (Homebrew arm64 vs
+x86_64, pyenv shims, `~/.local/bin`). The service definition sets that `PATH`
+explicitly.
+
+`--dangerously-skip-permissions` is not hardcoded. Whether to bypass an assistant's
+permission prompts is the operator's decision about their own machine, so it is
+opt-in via `WEBMUX_CLAUDE_FLAGS` and empty by default.
+
+## Enforcement
+
+Each property above has a test, and the test suite is the deploy gate rather than a
+checklist:
+
+```bash
+python3 webmux_restore_test.py     # 178 tests, no test dependencies, a few seconds
+ruff check .                       # S (flake8-bandit), F, B, E9 — passes clean
+```
+
+`POST /api/update` pulls `--ff-only`, runs the whole suite, and restarts only if it
+passes, returning the checkout to the previous commit if it does not. The remote and
+branch are fixed in code, nothing is read from the request body, and a dirty
+checkout is refused with `409`.
+
+Relevant tests: `TestRemoteAccess`, `TestEveryStateChangingRouteIsOriginGuarded`,
+`TestNoWebmuxOwnedSessionState`, `TestUpdateEndpoint`, `TestPtyBackpressure`.
+
+## Reporting
+
+This is a personal utility with a single operator. Raise anything found directly
+with the repository owner.

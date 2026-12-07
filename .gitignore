@@ -25,8 +25,9 @@ env/
 Thumbs.db
 
 # Tool artifacts
-.disney_dev_mcp/
 .chroma/
+.pytest_cache/
+.ruff_cache/
 
 # Build artifacts
 dist/
@@ -45,3 +46,13 @@ config/env
 # Internal notes / handovers — not for public repo
 HANDOVER-*.md
 docs/journal.md
+
+# Working notes — deliberately NOT published.
+# CLAUDE.md and docs/ hold the expensive part of this project (how each memory
+# leak was measured, why the CJK problem is arithmetic, why the iOS input path is
+# left to xterm) but they are written as internal notes: they name machines,
+# reference an employer's infrastructure, and record decisions in a voice that is
+# not meant for strangers. Keep them local; they are still read by whoever works
+# in the checkout, which is the only audience they were written for.
+CLAUDE.md
+docs/
