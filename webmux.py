@@ -1170,7 +1170,10 @@ async def terminal_ws(request):
         os.close(slave_fd)
         env = os.environ.copy()
         env["TERM"] = "xterm-256color"
-        os.execvpe("tmux", ["tmux", "attach-session", "-t", session_name], env)
+        # -T hyperlinks: tmux only forwards OSC 8 links (Claude Code's labelled
+        # file/PR links) to clients that declare the feature, and xterm-256color
+        # doesn't. Without it the URL is stripped and only the label arrives.
+        os.execvpe("tmux", ["tmux", "-T", "hyperlinks", "attach-session", "-t", session_name], env)
         os._exit(1)
 
     os.close(slave_fd)
@@ -3045,10 +3048,10 @@ HTML = r"""<!DOCTYPE html>
   }
   /* Font controls stay hidden until you hover the Projects header — font size
      is a rare tweak, so it shouldn't sit there as permanent visual noise. */
-  .sb-font-controls { display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s; }
+  .sb-font-controls { display: flex; gap: 2px; margin-left: auto; opacity: 0; transition: opacity 0.12s; }
   .sidebar-section:hover .sb-font-controls { opacity: 1; }
   /* Expand/collapse all: always visible (no hover gate) so they work on touch. */
-  .sb-tree-controls { display: flex; gap: 2px; margin-left: auto; }
+  .sb-tree-controls { display: flex; gap: 2px; margin-left: 6px; }
 
   /* Touch key row — the soft keyboard has no Esc/Ctrl/Tab/arrows. Hidden by
      default and shown only under `pointer: coarse`, so a desktop never pays for
@@ -3629,13 +3632,13 @@ HTML = r"""<!DOCTYPE html>
     <span>Projects</span>
     <!-- Always visible, unlike the hover-only font controls beside them: a phone
          has no hover, so a hover-gated control is unreachable there. -->
-    <span class="sb-tree-controls">
-      <span class="sb-font-btn" onclick="expandAllProjects()" title="Expand all projects">&#9662;</span>
-      <span class="sb-font-btn" onclick="collapseAllProjects()" title="Collapse all projects">&#9656;</span>
-    </span>
     <span class="sb-font-controls">
       <span class="sb-font-btn" onclick="changeSidebarFont(-1)" title="Smaller sidebar text">A-</span>
       <span class="sb-font-btn" onclick="changeSidebarFont(1)" title="Larger sidebar text">A+</span>
+    </span>
+    <span class="sb-tree-controls">
+      <span class="sb-font-btn" onclick="expandAllProjects()" title="Expand all projects">&#9662;</span>
+      <span class="sb-font-btn" onclick="collapseAllProjects()" title="Collapse all projects">&#9656;</span>
     </span>
   </div>
   <div id="session-list"></div>
@@ -3931,6 +3934,13 @@ function initTerminal() {
     cursorStyle: 'bar',
     scrollback: 50000,
     rightClickSelectsWord: true,
+    // OSC 8 links: open http(s) straight in a new tab instead of xterm's
+    // default confirm() prompt; any other scheme is ignored.
+    linkHandler: {
+      activate: function(e, uri) {
+        if (/^https?:\/\//i.test(uri)) window.open(uri, '_blank', 'noopener');
+      }
+    },
     theme: darkTermTheme
   });
   fitAddon = new FitAddon.FitAddon();
