@@ -50,7 +50,7 @@ the validators run first.
 
 Driving `tmux`, `git` and `claude` is the feature, so this file runs subprocesses.
 Every call is list-form, and the one `exec` is
-`os.execvpe("tmux", ["tmux", "attach-session", "-t", name], env)` after
+`os.execvpe("tmux", ["tmux", "-T", "hyperlinks", "attach-session", "-t", name], env)` after
 `pty.fork()`, which is what provides a real terminal; its single variable argument
 has already been through `safe_session`, and the environment is constructed rather
 than inherited wholesale.
