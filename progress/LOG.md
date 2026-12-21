@@ -2,6 +2,9 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-21 · KGTEH2HXKQ · Installed 2.3.3
+- Leo ran `brew upgrade webmux && launchctl kickstart -k gui/$UID/local.webmux`. Verified: `brew list` 2.3.3, `local.webmux` running CLT Python on the brew libexec, :3033 → 200.
+
 ## 2026-12-21 · KGTEH2HXKQ · progress/ created; /sync logs per repo
 - Added this `progress/` (c2878e9). Leo's rule: every repo keeps its own progress; never log one repo's work in another's.
 - The webmux entry first went to home-automation's progress by mistake; reverted there (home-automation 2ff6891).
