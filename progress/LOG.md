@@ -2,13 +2,6 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
-## 2026-12-08 · MacBook Air M4 13 (5) · v2.3.3: clickable OSC 8 links, sidebar button order
-- Why links failed: tmux strips OSC 8 hyperlinks (Claude Code's labelled file/PR links) unless the client declares the `hyperlinks` feature, and xterm-256color doesn't. Plain URLs always worked. Fix attaches with `tmux -T hyperlinks` (per client, no global `terminal-features` change) and a `linkHandler` opens http(s) in a new tab without xterm's confirm(); other schemes are ignored (c7f79e4).
-- Sidebar: A-/A+ (hover-only) now sit before the always-visible ▾ ▸, which stay flush right (c7f79e4).
-- Released v2.3.3 (335456a, tag v2.3.3) by hand, since upstream removed `scripts/release.sh`: bump `__version__` + pyproject, run `webmux_restore_test` (179 OK), tag, push, then edit tag/revision in homebrew-tap `Formula/webmux.rb` (tap 7b1ca2e). Leo confirmed both changes work in the browser.
-- Verified in headless Chrome over CDP against a spare-port copy: plain URL, wrapped 150-char URL, OSC 8 https link open; `file://` OSC 8 is ignored.
-- Same session: removed the `com.webmux.tunnel` ssh forward to KGTDH2HXKJ.local that held :3033 (already gone when checked); statusline made one line without cost.
-
 ## 2026-12-21 · KGTEH2HXKQ · Installed 2.3.3
 - Leo ran `brew upgrade webmux && launchctl kickstart -k gui/$UID/local.webmux`. Verified: `brew list` 2.3.3, `local.webmux` running CLT Python on the brew libexec, :3033 → 200.
 
@@ -22,3 +15,10 @@ Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with 
 - Repo synced to v2.3.3 (e034678). The installed brew formula is still 2.3.2.
 - This Mac runs webmux as the `local.webmux` LaunchAgent (`~/.local/bin/webmux-lan`, CLT Python 3.9, because Homebrew Python can't reach 192.168.50.x). After `brew upgrade webmux`, restart with `launchctl kickstart -k gui/$UID/local.webmux`, not `brew services`.
 - Same session, outside the repo: Claude Code /doctor disabled 9 unused plugins and 10 unused MCP servers (backups `~/.claude/settings.json.bak-doctor`, `~/.claude.json.bak-doctor`); `brew upgrade node` 26.10 → 26.14 fixed the playwright MCP (llhttp 9.4 dylib was gone); statusline shows ctx % of the 400k auto-compact window plus 5h/7d limits.
+
+## 2026-12-08 · MacBook Air M4 13 (5) · v2.3.3: clickable OSC 8 links, sidebar button order
+- Why links failed: tmux strips OSC 8 hyperlinks (Claude Code's labelled file/PR links) unless the client declares the `hyperlinks` feature, and xterm-256color doesn't. Plain URLs always worked. Fix attaches with `tmux -T hyperlinks` (per client, no global `terminal-features` change) and a `linkHandler` opens http(s) in a new tab without xterm's confirm(); other schemes are ignored (c7f79e4).
+- Sidebar: A-/A+ (hover-only) now sit before the always-visible ▾ ▸, which stay flush right (c7f79e4).
+- Released v2.3.3 (335456a, tag v2.3.3) by hand, since upstream removed `scripts/release.sh`: bump `__version__` + pyproject, run `webmux_restore_test` (179 OK), tag, push, then edit tag/revision in homebrew-tap `Formula/webmux.rb` (tap 7b1ca2e). Leo confirmed both changes work in the browser.
+- Verified in headless Chrome over CDP against a spare-port copy: plain URL, wrapped 150-char URL, OSC 8 https link open; `file://` OSC 8 is ignored.
+- Same session: removed the `com.webmux.tunnel` ssh forward to KGTDH2HXKJ.local that held :3033 (already gone when checked); statusline made one line without cost.
