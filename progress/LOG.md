@@ -2,6 +2,13 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-08 · MacBook Air M4 13 (5) · v2.3.3: clickable OSC 8 links, sidebar button order
+- Why links failed: tmux strips OSC 8 hyperlinks (Claude Code's labelled file/PR links) unless the client declares the `hyperlinks` feature, and xterm-256color doesn't. Plain URLs always worked. Fix attaches with `tmux -T hyperlinks` (per client, no global `terminal-features` change) and a `linkHandler` opens http(s) in a new tab without xterm's confirm(); other schemes are ignored (c7f79e4).
+- Sidebar: A-/A+ (hover-only) now sit before the always-visible ▾ ▸, which stay flush right (c7f79e4).
+- Released v2.3.3 (335456a, tag v2.3.3) by hand, since upstream removed `scripts/release.sh`: bump `__version__` + pyproject, run `webmux_restore_test` (179 OK), tag, push, then edit tag/revision in homebrew-tap `Formula/webmux.rb` (tap 7b1ca2e). Leo confirmed both changes work in the browser.
+- Verified in headless Chrome over CDP against a spare-port copy: plain URL, wrapped 150-char URL, OSC 8 https link open; `file://` OSC 8 is ignored.
+- Same session: removed the `com.webmux.tunnel` ssh forward to KGTDH2HXKJ.local that held :3033 (already gone when checked); statusline made one line without cost.
+
 ## 2026-12-21 · KGTEH2HXKQ · Installed 2.3.3
 - Leo ran `brew upgrade webmux && launchctl kickstart -k gui/$UID/local.webmux`. Verified: `brew list` 2.3.3, `local.webmux` running CLT Python on the brew libexec, :3033 → 200.
 
