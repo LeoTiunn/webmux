@@ -1,10 +1,10 @@
 # NOW
 
-_Last updated: 2026-12-22 · MacBook Air M4 13 (5)_
+_Last updated: 2026-12-22 · MacBook Air M2 15_
 
 ## In progress
 - Hub and MacBook Air M4 13 (5) are on 2.4.1. Left: `brew upgrade` + restart on KGTEH2HXKQ if not done, and check that a browser that never opened the `?here=` link shows Local.
-- Join the other Air to the hub (MacBook Air M4 13 (5) is joined). Needs Leo at that Air: `brew update && brew upgrade webmux`, restart webmux, add the device on the hub's `/devices`, paste its code into that Air's `localhost:3033/settings` → Hub.
+- Join MacBook Air M2 15 to the hub (still on 2.3.3; MacBook Air M4 13 (5) is joined). Needs Leo at that Air: `brew update && brew upgrade webmux`, `brew services restart webmux`, add the device on the hub's `/devices`, paste its code into that Air's `localhost:3033/settings` → Hub.
 - ClaudeRemote v10.0.0 is released but untested on a real phone. Next: Leo updates the Pixel 10 (Settings → App Update), signs in, and opens a session.
 
 ## Watching

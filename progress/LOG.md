@@ -2,6 +2,12 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-22 · MacBook Air M2 15 · State of this Air before joining the hub
+- Late entry for work done here on 2026-12-07 and 12-09, not logged at the time. This is "the other Air" in NOW.
+- Removed this Air's own `com.webmux.tunnel` LaunchAgent and the ssh forward that held :3033 (backup of the ssh config: `~/.ssh/config.bak.20261207122106`). webmux moved from port 13033 to 3033.
+- Upgraded by brew 1.19.0 → 2.3.2 → 2.3.3; runs with `brew services` (`sh.brew.webmux`). Checked today: still 2.3.3, :3033 → 200. Not on 2.4.x, not joined to the hub.
+- `WEBMUX_CLAUDE_FLAGS` is not set in `~/.config/webmux/env` here, so resumed and restarted sessions do not get the bypass flag (see 2026-12-21, KGTEH2HXKQ).
+
 ## 2026-12-22 · MacBook Air M4 13 (5) · Hub is on 2.4.1
 - The hub runs the v2.4.1 code (md5 of the container's files matches the repo), still on its public address.
 - Two deploys ran at once: `nas/deploy.sh --update` from this Air and a full one, apparently from KGTEH2HXKQ, which rewrote `.env`. The Air's failed at the restart step and the hub was down for about a minute; the other one brought it up. Deploy from one machine at a time.
