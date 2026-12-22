@@ -2,6 +2,12 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-22 · MacBook Air M4 13 (5) · v2.4.1: the hub finds the browser's Mac by itself
+- Why: at home the Air and the mini share one public address, so the hub marked neither as Local. Leo found opening the `?here=` link once "not smart".
+- Released v2.4.1 (8eee47d, tap 45ffda2). The hub asks the machines at the browser's address whether the connection's source port is theirs (`_op_browser_here`, lsof). Rejected: the page probing `localhost:3033` (Chrome asks permission, Safari may block it).
+- Verified: 209 tests, and a local hub + agent + fresh Chrome showed Local without the link. NOT verified: the real hub, which still runs 2.4.0. If the router or Docker rewrites source ports it falls back to the old rule.
+- This Air runs 2.4.1 and is connected.
+
 ## 2026-12-22 · MacBook Air M4 13 (5) · Upgraded to 2.4.0, joined the hub
 - `brew upgrade` took webmux 2.3.3 → 2.4.0 and tmux 3.8 → 3.8a; existing tmux sessions survived. This Mac runs webmux with `brew services` (`sh.brew.webmux`), not `local.webmux`.
 - Leo joined it through the hub's public address, so it should also work away from home (not tested). Verified: `localhost:3033/settings` → Hub says "connected". The hub's own session list was not checked.
