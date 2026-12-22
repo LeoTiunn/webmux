@@ -2,6 +2,12 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-22 · KGTEH2HXKQ · v2.4.0 released, hub live at home
+- Released v2.4.0 (b14498b, tag v2.4.0, tap fe04680). Hub container `webmux-hub` runs on the NAS at `https://192.168.50.248:9487`, home network only. Login `leo`; password in `~/.secrets` (`WEBMUX_HUB_PASSWORD`).
+- Mac mini upgraded and joined: 9 sessions listed, terminal through the hub works.
+- Leo chose the public address with 6-digit codes. The mini joined with the hub's own CA, so it must join again after the switch to the public certificate. Join the Airs after the switch, so they work away from home too.
+- Router SSH refused this Mac's key, so the certificate has to come from the web UI export.
+
 ## 2026-12-22 · KGTEH2HXKQ · Hub on the NAS, ClaudeRemote v10 (not deployed)
 - Decision (Leo): the server is on the NAS and optional; Macs never connect to each other, and nothing connects into a Mac. Each webmux dials out to the hub. The first plan (peer-to-peer) was dropped.
 - `webmux_hub.py` serves the same page and API with sessions named `<device>/<name>`; projects are matched by git `origin`. Deploy with `nas/deploy.sh`.
