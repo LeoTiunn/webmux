@@ -2,7 +2,7 @@
 """webmux — Browser-based tmux terminal client.
 Full xterm.js terminal emulator connected to tmux sessions via WebSocket."""
 
-__version__ = "2.4.0"
+__version__ = "2.4.1"
 
 import asyncio
 import base64
@@ -15,6 +15,7 @@ import os
 import pty
 import re
 import secrets
+import shutil
 import signal
 import ssl
 import struct
@@ -4674,14 +4675,15 @@ function visibleSessions() {
 function renderDevices() {
   if (!HUB) return;
   if (deviceFilter && !devices.some(function(d) { return d.id === deviceFilter; })) deviceFilter = '';
-  // The hub can tell which device this browser is on, unless several share one
-  // address (NAT). The link in that Mac's own Settings (?here=) settles it.
+  // A machine that recognised this browser's connection is certain. Otherwise go by
+  // the link in that Mac's own Settings (?here=), then by the hub's guess.
+  var sure = devices.some(function(d) { return d.local_sure; });
   var here = localStorage.getItem('webmux-here') || '';
   var known = devices.some(function(d) { return d.id === here; });
   var list = devices.map(function(d) {
     var mine = sessions.filter(function(s) { return s.device === d.id; });
     return {id: d.id, name: d.name, online: d.online, count: mine.length,
-            local: known ? d.id === here : d.local,
+            local: sure ? d.local_sure : known ? d.id === here : d.local,
             working: d.online && mine.some(function(s) { return s.busy; }),
             seen: d.last_seen};
   });
@@ -6377,6 +6379,33 @@ async def _op_sync(local, out, url, m):
     return await _local_post(local, "/api/sessions/sync", {"session": m.get("session")})
 
 
+def _ports_to_hub(port):
+    # type: (int) -> Dict[int, int]
+    """Local port -> pid, for this user's open connections to the hub's port."""
+    exe = shutil.which("lsof") or "/usr/sbin/lsof"   # a service's PATH lacks /usr/sbin
+    r = subprocess.run([exe, "-nP", "-a", "-iTCP:%d" % port, "-sTCP:ESTABLISHED", "-Fpn"],
+                       capture_output=True, text=True, timeout=3)
+    pid, found = 0, {}
+    for line in r.stdout.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:])
+        elif line.startswith("n") and line.endswith(":%d" % port) and "->" in line:
+            found[int(line[1:].split("->")[0].rsplit(":", 1)[1])] = pid
+    return found
+
+
+async def _op_browser_here(local, out, url, m):
+    """Is the browser that reached the hub from source port `port` on this machine?
+    `known` is whether we can tell: only if the hub sees our own connection's real
+    source port (`own`) too, i.e. nothing on the way rewrites ports."""
+    try:
+        ports = await _in_thread(_ports_to_hub, urlparse(url).port or 443)
+    except subprocess.SubprocessError:
+        return {"ok": False, "error": "could not list connections"}
+    return {"ok": True, "known": ports.get(m.get("own")) == os.getpid(),
+            "here": ports.get(m.get("port"), os.getpid()) != os.getpid()}
+
+
 async def _op_upload(local, out, url, m):
     """Fetch the file body from the hub and stream it to our own upload handler."""
     async with out.get(url + "/agent/upload", params={"id": m["rid"]}) as r:
@@ -6403,7 +6432,7 @@ async def _op_terminal(local, out, url, m):
 _AGENT_OPS = {"conversations": _op_conversations, "progress": _op_progress,
               "create": _op_create, "create_project": _op_create_project,
               "close": _op_close, "sync": _op_sync, "upload": _op_upload,
-              "terminal": _op_terminal}
+              "terminal": _op_terminal, "browser_here": _op_browser_here}
 
 
 async def _pump(a, b):

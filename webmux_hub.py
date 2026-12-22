@@ -94,6 +94,7 @@ class _Device:
         self.ws = None
         self.seen = 0
         self.peer = ""       # address it dialled from
+        self.port = 0        # and the source port, as seen here
         self.state = {}      # type: Dict
         self.replies = {}    # type: Dict[str, asyncio.Future]
 
@@ -119,6 +120,7 @@ class _Device:
 
 _devices = {}        # type: Dict[str, _Device]
 _conv_device = {}    # type: Dict[str, str]   # conversation id -> device id
+_here_cache = {}     # type: Dict[Tuple[str, int], Tuple[float, Dict]]  # browser -> replies
 _dialbacks = {}      # type: Dict[str, Tuple[str, asyncio.Future]]  # one-time id -> waiter
 
 
@@ -188,7 +190,7 @@ async def hub_agent_ws(request):
     if old is not None and not old.closed:
         await old.close()
     dev.seen = int(time.time())
-    dev.peer = request.remote or ""
+    dev.peer, dev.port = request.remote or "", _peer_port(request)
     await ws.send_json({"t": "hello", "device": dev.id})
     try:
         async for msg in ws:
@@ -317,14 +319,39 @@ def _hub_devices():
             for did, d in sorted(_device_registry().items())]
 
 
+def _peer_port(request):
+    peer = request.transport.get_extra_info("peername") if request.transport else None
+    return peer[1] if peer else 0
+
+
+async def _ask_browser_here(request, dids):
+    """Ask machines at this browser's address whether its connection is theirs.
+    Remembered briefly: the page polls, and each answer runs lsof."""
+    key, now = (request.remote or "", _peer_port(request)), time.monotonic()
+    for k in [k for k, v in _here_cache.items() if v[0] < now]:
+        del _here_cache[k]
+    known = _here_cache.setdefault(key, (now + 30, {}))[1]
+    ask = [i for i in dids if i not in known]
+    for did, r in zip(ask, await asyncio.gather(*[
+            _device(i).ask("browser_here", timeout=2, port=key[1], own=_device(i).port)
+            for i in ask])):
+        known[did] = r if isinstance(r, dict) and r.get("ok") and r.get("known") else {}
+    return known
+
+
 async def hub_devices(request):
-    """`local`: this browser is on that machine, judged by both coming from one
-    address. Behind NAT several machines share an address, so an ambiguous match
-    marks none; the page then goes by the ?here= link from that Mac's Settings."""
+    """`local`: this browser is on that machine. Machines at the browser's address
+    (several, behind NAT) are asked if the connection is theirs: `local_sure`. One that
+    can't tell (older webmux, or a proxy or NAT that rewrites ports) counts as local
+    only when it is alone at that address."""
     devs = _hub_devices()
-    here = [d for d in devs if d["online"] and _device(d["id"]).peer == request.remote]
+    here = [d["id"] for d in devs if d["online"] and _device(d["id"]).peer == request.remote]
+    replies = await _ask_browser_here(request, here)
+    sure = [i for i in here if replies[i].get("here")]
+    guess = here if len(here) == 1 and not replies[here[0]] else []
     for d in devs:
-        d["local"] = len(here) == 1 and d is here[0]
+        d["local_sure"] = sure == [d["id"]]
+        d["local"] = d["local_sure"] or guess == [d["id"]]
     return web.json_response(devs)
 
 

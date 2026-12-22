@@ -6,7 +6,9 @@ import inspect
 import json
 import os
 import re
+import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -33,7 +35,8 @@ class HubCase(unittest.TestCase):
         self.dir = Path(tmp.name)
         for obj, name, val in (
                 (hub, "DEVICES_FILE", self.dir / "devices.json"), (hub, "_devices", {}),
-                (hub, "_dialbacks", {}), (hub, "_conv_device", {}), (hub, "_totp_used", [0]),
+                (hub, "_dialbacks", {}), (hub, "_here_cache", {}), (hub, "_conv_device", {}),
+                (hub, "_totp_used", [0]),
                 (wm, "HUB_FILE", self.dir / "hub.json"), (wm, "CONFIG_DIR", self.dir),
                 (wm, "AUTH_SESSIONS_FILE", self.dir / "s.json"), (wm, "_auth_sessions", None),
                 (wm, "REMOTE", True), (wm, "REMOTE_ALLOW", "192.168.50.0/24"),
@@ -169,6 +172,38 @@ class TestRouting(HubCase):
         got = json.loads(run(hub.hub_devices(self.req("GET", "/"))).body)
         self.assertEqual([d["local"] for d in got], [False, False])
 
+    def local(self, *replies):
+        """Marks for machines at the browser's own address that answer like this."""
+        hub._devices.clear()
+        hub._here_cache.clear()
+        wm._write_private_json(hub.DEVICES_FILE, {})
+        for i, r in enumerate(replies):
+            d = self.device("M%d" % i, {})
+            d.peer, d.ask = LAN, mock.AsyncMock(return_value=r)
+        got = json.loads(run(hub.hub_devices(self.req("GET", "/"))).body)
+        return [(d["local"], d["local_sure"]) for d in got]
+
+    def test_the_machine_that_owns_the_connection_is_local(self):
+        yes, no = ({"ok": True, "known": True, "here": h} for h in (True, False))
+        blind = {"ok": True, "known": False, "here": False}
+        old = {"ok": False, "error": "unknown operation"}
+        none, sure, guess = (False, False), (True, True), (True, False)
+        self.assertEqual(self.local(no, yes), [none, sure])
+        self.assertEqual(self.local(old, yes), [none, sure])
+        self.assertEqual(self.local(no), [none], "a phone at home is not the Mac")
+        self.assertEqual(self.local(no, old), [none, none])
+        self.assertEqual(self.local(blind), [guess])
+        self.assertEqual(self.local(old), [guess])
+        self.assertEqual(self.local(blind, blind), [none, none])
+        self.assertEqual(self.local(dict(yes, known=False)), [guess])
+
+    def test_a_polling_page_is_asked_about_once(self):
+        d = self.device("A", {})
+        d.peer = LAN
+        for _ in range(3):
+            run(hub.hub_devices(self.req("GET", "/")))
+        self.assertEqual(d.ask.await_count, 1)
+
 
 class TestMachineSide(HubCase):
     def test_join_code_round_trip_and_rejects(self):
@@ -180,11 +215,36 @@ class TestMachineSide(HubCase):
             self.assertIsNone(wm.decode_join(bad), bad)
 
     def test_the_hub_cannot_ask_for_anything_else(self):
-        self.assertEqual(sorted(wm._AGENT_OPS), ["close", "conversations", "create",
+        self.assertEqual(sorted(wm._AGENT_OPS), ["browser_here", "close", "conversations", "create",
                          "create_project", "progress", "sync", "terminal", "upload"])
         ws = mock.Mock(closed=False, send_json=mock.AsyncMock())
         run(wm._agent_answer(ws, None, None, "", {"op": "settings", "id": "1"}))
         self.assertFalse(ws.send_json.call_args[0][0]["data"]["ok"])
+
+    def test_browser_here_from_real_sockets(self):
+        """Our own connection proves ports survive; another process's is a browser."""
+        srv = socket.create_server(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        own = socket.create_connection(("127.0.0.1", port))
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import socket,sys;s=socket.create_connection(('127.0.0.1',%d));"
+             "print(s.getsockname()[1],flush=True);sys.stdin.read()" % port],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            theirs, mine = int(child.stdout.readline()), own.getsockname()[1]
+
+            def ask(p, o):
+                r = run(wm._op_browser_here(None, None, "https://h:%d" % port,
+                                            {"port": p, "own": o}))
+                return r["known"], r["here"]
+            self.assertEqual(ask(theirs, mine), (True, True))
+            self.assertEqual(ask(1, mine), (True, False))
+            self.assertEqual(ask(mine, mine), (True, False))
+            self.assertEqual(ask(theirs, 1), (False, True))
+        finally:
+            child.communicate()
+            own.close()
+            srv.close()
 
     def test_a_project_the_machine_does_not_have(self):
         res = run(wm._op_create(None, None, "", {"project": "/etc", "fresh": True}))

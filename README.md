@@ -120,7 +120,8 @@ phone / any Mac ──HTTPS──> hub (NAS) <──WebSocket── webmux on ea
   sessions show which machine they run on.
 - Open, continue, close, upload and read `progress/` on any connected machine. Machines
   that are asleep or off are greyed out with what was last running there.
-- **Local** marks the machine this browser is on. If it can't tell, open the link in that
+- **Local** marks the machine this browser is on: the hub asks the machines at your address
+  which of them owns the browser's connection. If a proxy hides that, open the link in that
   machine's **Settings → Hub** once.
 
 **Deploy** (Docker on a NAS; edit `DIR` in the script for another path):
