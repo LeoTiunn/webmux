@@ -5,8 +5,8 @@
 #   nas/deploy.sh hub.example.com \     # also reachable from the internet; needs a
 #       fullchain.pem privkey.pem          # real certificate, and turns on 6-digit codes
 #
-# NAS login, hub password and code secret live in ~/.secrets (NAS_*, WEBMUX_HUB_PASSWORD,
-# WEBMUX_HUB_TOTP). Missing hub values are generated there on first run; never printed.
+# NAS login, hub password and code secret live in ~/.secrets (NAS_*, WEBMUX_HUB_USER,
+# WEBMUX_HUB_PASSWORD, WEBMUX_HUB_TOTP). Missing hub values are generated there on first run; never printed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 DIR=/volume1/docker/webmux-hub
@@ -46,7 +46,7 @@ COPYFILE_DISABLE=1 tar --no-xattrs -cf - webmux.py webmux_hub.py -C nas Dockerfi
   echo "WEBMUX_REMOTE_PORT=$PORT"
   echo "WEBMUX_REMOTE_ALLOW=${NAS_HOST%.*}.0/24"
   echo "WEBMUX_REMOTE_VPN=${WEBMUX_HUB_VPN:-}"
-  echo "WEBMUX_USER=leo"
+  echo "WEBMUX_USER=${WEBMUX_HUB_USER:-leo}"
   echo "WEBMUX_PASS_HASH=$HASH"
   echo "WEBMUX_SESSION_DAYS=30"
   if [ -n "$PUBLIC" ]; then
