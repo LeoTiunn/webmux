@@ -2,6 +2,15 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-22 · KGTEH2HXKQ · Hub on the NAS, ClaudeRemote v10 (not deployed)
+- Decision (Leo): the server is on the NAS and optional; Macs never connect to each other, and nothing connects into a Mac. Each webmux dials out to the hub. The first plan (peer-to-peer) was dropped.
+- `webmux_hub.py` serves the same page and API with sessions named `<device>/<name>`; projects are matched by git `origin`. Deploy with `nas/deploy.sh`.
+- Close and Auto-sync (off by default) are new in `webmux.py`. "Restart all" stays per Mac.
+- Apple's Python (LibreSSL) rejects a CA with IP name constraints, so join codes carry an unconstrained copy of the hub CA (`machine_ca()`).
+- ClaudeRemote v10 replaces SSH with the hub. A push to its `main` publishes the release phones update to, so the hub must be live first.
+- Verified: unit tests, a hub with two simulated Macs, and the app in an emulator (sign-in, terminal, reconnect, new, close, upload). Not verified: the real NAS, real Airs, a Pixel, mobile data.
+- A copied router certificate needs `nas/deploy.sh` run again after each renewal (current one ends 2027-02-26).
+
 ## 2026-12-22 · KGTEH2HXKQ · Restarted sessions follow the latest Opus
 - Why: ↻ restart-all uses `claude --resume`, and a resumed session keeps the model it was saved on, so a new default never reached existing sessions.
 - Fix is per machine, not in the repo: `"ANTHROPIC_DEFAULT_MODEL": "opus"` under `env` in `~/.claude/settings.json` (backup `settings.json.bak-model`). Other devices need the same line.

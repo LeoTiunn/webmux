@@ -106,6 +106,46 @@ so trust the local CA once:
 The CA can only vouch for the allowed network and `*.local`, so trusting it does
 not let it impersonate any other site.
 
+## Hub: every machine on one page
+
+Optional. Each machine keeps running its own webmux at `localhost:3033`, with or without
+the hub. Joined machines report to it, so one bookmark lists every session on every
+machine, and a phone can reach a laptop without knowing where it is.
+
+```
+phone / any Mac ──HTTPS──> hub (NAS) <──WebSocket── webmux on each Mac
+```
+
+- The same repo on several machines is one project (matched by its git `origin`); its
+  sessions show which machine they run on.
+- Open, continue, close, upload and read `progress/` on any connected machine. Machines
+  that are asleep or off are greyed out with what was last running there.
+- **Local** marks the machine this browser is on. If it can't tell, open the link in that
+  machine's **Settings → Hub** once.
+
+**Deploy** (Docker on a NAS; edit `DIR` in the script for another path):
+
+```bash
+nas/deploy.sh                                               # home network and VPN only
+nas/deploy.sh hub.example.com fullchain.pem privkey.pem     # reachable from the internet
+```
+
+The second form turns on 6-digit codes and needs a real certificate and a router
+port-forward of 9487. Read [SECURITY.md](SECURITY.md#hub) first.
+
+**Join a machine:** on the hub open ⚙ → Devices, name it, and paste the code into that
+machine's `localhost:3033/settings` under **Hub**.
+
+**Auto-sync** (Settings, off by default) fetches every 5 minutes for repos open in tmux,
+fast-forwards clean ones, and pushes commits already made. It never commits, merges,
+stashes or forces.
+
+**Clients:** a native client signs in with `POST /login` (`username`, `password`, `code`)
+and keeps the `webmux_session` cookie. Session names are `<device>/<name>`.
+`/ws/terminal?session=&cols=&rows=` carries raw bytes in binary frames and
+`{"type":"resize","cols":,"rows":}` / `{"type":"live"}` (leave scrollback) in text frames.
+[ClaudeRemote](https://github.com/LeoTiunn/ClaudeRemote) is the Android one.
+
 ## Configuration
 
 All settings at **http://localhost:3033/settings**. Stored in `~/.config/webmux/env`.
@@ -147,7 +187,8 @@ versions behind while a newer copy ran from the checkout.
 
 ```bash
 python3 webmux.py                  # run
-python3 webmux_restore_test.py     # 178 tests, no test dependencies
+python3 webmux_restore_test.py     # 179 tests, no test dependencies
+python3 webmux_hub_test.py         # hub tests
 ruff check .                       # security lint (flake8-bandit family)
 ```
 

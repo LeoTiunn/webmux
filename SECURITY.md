@@ -3,7 +3,8 @@
 webmux serves your local `tmux` sessions to a browser on `127.0.0.1`. It runs as
 the logged-in user and gives that user a terminal on their own machine. An optional
 remote listener, off by default, lets a device on the home network sign in over
-HTTPS; see [Remote access](#remote-access).
+HTTPS; see [Remote access](#remote-access). A machine can also join a hub, which is
+off until you paste a join code; see [Hub](#hub).
 
 ## Properties
 
@@ -14,8 +15,8 @@ HTTPS; see [Remote access](#remote-access).
 | **Origin-checked** | `_reject_cross_origin()` guards the WebSocket and every state-changing route. On `terminal_ws` the check runs before `ws.prepare()`. The origin is parsed with `urlparse` and its hostname matched against a fixed set; an absent `Origin` is allowed (curl, native clients, plain navigations) and `"null"` is refused. |
 | **Validated input** | Every request-supplied value is checked at the handler entry, before it can reach an argument list — see the table below. |
 | **No shell** | Every subprocess call is list-form. `shell=True`, `os.system`, `os.popen`, `eval` and `exec` do not appear in this file. |
-| **No plaintext secrets** | The remote password is stored only as a PBKDF2 hash, login tokens only as SHA-256 hashes, both in files with mode `600`. Neither is printed or logged. No outbound connections, no telemetry, and terminal content is not logged. |
-| **Nothing destructive** | No DELETE route exists. Sessions are ended in Claude Code and tmux, not from the web UI. |
+| **No plaintext secrets** | The remote password is stored only as a PBKDF2 hash, login tokens only as SHA-256 hashes, both in files with mode `600`. Neither is printed or logged. No telemetry. The only outbound connection is to a hub you joined; `git fetch`/`push` run by Auto-sync (off by default) are the only other network use, and terminal content is not logged. |
+| **Nothing destructive** | No DELETE route exists. Close (hub page only) types `/exit`, waits for Claude to finish, then `exit`. It never kills a tmux session, and a busy Claude needs a second confirmation. |
 
 ## Remote access
 
@@ -31,6 +32,24 @@ allowed network.
 | **Real login** | Each sign-in issues a random 256-bit token as an `HttpOnly`, `Secure`, `SameSite=Strict` cookie, valid for `WEBMUX_SESSION_DAYS`. Changing the password revokes every token. Five failed attempts lock that address out for five minutes. |
 | **Host-only controls** | Settings, Update and Restart all return `403` to a remote peer even after sign-in. |
 | **Same-origin** | A remote request with an `Origin` must match `https://` plus its own `Host`. The loopback listener keeps its own fixed list of local origins. |
+
+## Hub
+
+`webmux_hub.py` runs on one always-on box and shows every joined machine on one page.
+
+**What joining means:** whoever can sign in to the hub can type into a terminal on every
+joined machine, as you. Treat the hub login like an SSH key to all of them.
+
+| Rule | How it is implemented |
+|---|---|
+| **Machines dial out** | A machine opens one WebSocket to the hub. The hub never connects to a machine, and joining opens no port on it. |
+| **Fixed list of requests** | The hub can ask only for the operations in `_AGENT_OPS`: list, open, close, sync, upload, terminal. Settings, Update and Restart are not among them. Directories come from the machine's own project list, never from the hub. |
+| **TLS always verified** | The join code pins the hub's CA, or uses the system trust store when the hub has a public certificate. There is no way to turn verification off. |
+| **Separate credentials** | Each machine has its own 256-bit token. The hub stores only its SHA-256; removing a device ends its access at once. A device token opens no page, and a login opens no `/agent/` route. |
+| **One-time connections** | Each terminal and upload is a connection the machine opens back with a single-use id, valid only for the machine that was asked. |
+| **Nothing stored** | Uploads and terminal output pass through. The hub keeps the device list and sign-ins only. |
+| **Private by default** | The same rules as [Remote access](#remote-access): allowed networks only, before the login page. |
+| **Public address** | `WEBMUX_HUB_PUBLIC` lifts the network rule for the hub only. It refuses to start without a TOTP secret and a real certificate. Codes work once, count toward the five-attempt lockout, and a failure does not say which factor was wrong. A machine's own webmux has no such setting. |
 
 ## Input validation
 
@@ -70,7 +89,8 @@ Each property above has a test, and the test suite is the deploy gate rather tha
 checklist:
 
 ```bash
-python3 webmux_restore_test.py     # 178 tests, no test dependencies, a few seconds
+python3 webmux_restore_test.py     # 179 tests, no test dependencies, a few seconds
+python3 webmux_hub_test.py         # the hub, and a machine's side of it
 ruff check .                       # S (flake8-bandit), F, B, E9 — passes clean
 ```
 
@@ -79,7 +99,7 @@ passes, returning the checkout to the previous commit if it does not. The remote
 branch are fixed in code, nothing is read from the request body, and a dirty
 checkout is refused with `409`.
 
-Relevant tests: `TestRemoteAccess`, `TestEveryStateChangingRouteIsOriginGuarded`,
+Relevant tests: `TestRemoteAccess`, `TestHubGate`, `TestSecondFactor`, `TestAutoSync`, `TestEveryStateChangingRouteIsOriginGuarded`,
 `TestNoWebmuxOwnedSessionState`, `TestUpdateEndpoint`, `TestPtyBackpressure`.
 
 ## Reporting

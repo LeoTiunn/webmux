@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Tests for the hub and the machine side of it. Run: python3 webmux_hub_test.py"""
+
+import asyncio
+import inspect
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from aiohttp.test_utils import make_mocked_request
+
+import webmux as wm
+import webmux_hub as hub
+
+LAN = "192.168.50.20"
+HOST = "192.168.50.248:9487"
+
+
+def run(coro):
+    return asyncio.new_event_loop().run_until_complete(coro)
+
+
+class HubCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        for obj, name, val in (
+                (hub, "DEVICES_FILE", self.dir / "devices.json"), (hub, "_devices", {}),
+                (hub, "_dialbacks", {}), (hub, "_conv_device", {}), (hub, "_totp_used", [0]),
+                (wm, "HUB_FILE", self.dir / "hub.json"), (wm, "CONFIG_DIR", self.dir),
+                (wm, "AUTH_SESSIONS_FILE", self.dir / "s.json"), (wm, "_auth_sessions", None),
+                (wm, "REMOTE", True), (wm, "REMOTE_ALLOW", "192.168.50.0/24"),
+                (wm, "REMOTE_VPN", ""), (wm, "_login_failures", {}),
+                (wm, "AUTH_USER", "leo"), (wm, "AUTH_PASS_HASH", wm.hash_password("pw"))):
+            p = mock.patch.object(obj, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def req(self, method, path, peer=LAN, **headers):
+        t = mock.Mock()
+        t.get_extra_info.side_effect = lambda k, d=None: (peer, 1) if k == "peername" else d
+        return make_mocked_request(method, path, headers=dict({"Host": HOST}, **headers),
+                                   transport=t)
+
+    def gate(self, request):
+        async def handler(r):
+            return wm.web.Response(text="ok")
+        return run(hub._hub_gate(request, handler)).status
+
+
+class TestHubGate(HubCase):
+    def test_device_token_and_login_do_not_cross(self):
+        _, token = hub.add_device("Air")
+        auth = {"Authorization": "Bearer " + token}
+        self.assertEqual(self.gate(self.req("GET", "/agent/ws", **auth)), 200)
+        self.assertEqual(self.gate(self.req("GET", "/api/sessions", **auth)), 401)
+        cookie = {"Cookie": "%s=%s" % (wm.AUTH_COOKIE, wm.new_auth_session())}
+        self.assertEqual(self.gate(self.req("GET", "/api/sessions", **cookie)), 200)
+        self.assertEqual(self.gate(self.req("GET", "/agent/ws", **cookie)), 401)
+
+    def test_removed_device_is_refused(self):
+        did, token = hub.add_device("Air")
+        wm._write_private_json(hub.DEVICES_FILE, {})
+        self.assertEqual(self.gate(self.req("GET", "/agent/ws",
+                                            Authorization="Bearer " + token)), 401)
+
+    def test_only_a_hash_of_the_token_is_stored(self):
+        _, token = hub.add_device("Air")
+        self.assertNotIn(token, hub.DEVICES_FILE.read_text())
+        self.assertEqual(hub.DEVICES_FILE.stat().st_mode & 0o777, 0o600)
+
+    def test_outside_peer_refused_unless_public(self):
+        self.assertEqual(self.gate(self.req("GET", "/login", peer="8.8.8.8")), 403)
+        self.assertEqual(self.gate(self.req("GET", "/agent/ws", peer="8.8.8.8")), 403)
+        with mock.patch.object(wm, "REMOTE_PUBLIC", True):
+            self.assertEqual(self.gate(self.req("GET", "/login", peer="8.8.8.8")), 200)
+            self.assertEqual(self.gate(self.req("GET", "/api/sessions", peer="8.8.8.8")), 401)
+            self.assertEqual(self.gate(self.req("GET", "/agent/ws", peer="8.8.8.8")), 401)
+
+    def test_a_machine_cannot_be_made_public(self):
+        """The flag has no setting; only webmux_hub.py turns it on."""
+        src = Path(wm.__file__).read_text()
+        self.assertEqual(re.findall(r"^\s*REMOTE_PUBLIC = .*$", src, re.M), ["REMOTE_PUBLIC = False"])
+
+    def test_every_post_route_checks_the_origin(self):
+        for r in hub._build_hub_app().router.routes():
+            if r.method == "POST":
+                self.assertIn("_reject_cross_origin(request)", inspect.getsource(r.handler),
+                              r.handler.__name__)
+        src = inspect.getsource(hub.hub_terminal_ws)
+        self.assertLess(src.index("_reject_cross_origin"), src.index("ws.prepare"))
+
+
+class TestSecondFactor(HubCase):
+    SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"  # noqa: S105  (RFC 6238 test vector)
+
+    def test_rfc6238_vectors(self):
+        for t, want in ((59, "287082"), (1111111109, "081804"), (2000000000, "279037")):
+            self.assertEqual(hub.totp_code(self.SECRET, t // 30), want)
+
+    def login(self, pw, code):
+        r = self.req("POST", "/login", Origin="https://" + HOST)
+        with mock.patch.object(hub, "TOTP_SECRET", self.SECRET), mock.patch.object(
+                wm.web.Request, "post", new=mock.AsyncMock(
+                    return_value={"username": "leo", "password": pw, "code": code})):
+            return run(hub.hub_login(r))
+
+    def test_both_factors_needed_and_a_code_works_once(self):
+        code = hub.totp_code(self.SECRET, int(time.time() // 30))
+        bad_code, bad_pw = self.login("pw", "000000"), self.login("no", code)
+        self.assertEqual((bad_code.status, bad_pw.status), (200, 200))
+        self.assertEqual(bad_code.text, bad_pw.text, "the reply says which factor was wrong")
+        self.assertEqual(self.login("pw", code).status, 302)
+        self.assertEqual(self.login("pw", code).status, 200, "a used code was accepted again")
+
+    def test_wrong_codes_lock_out(self):
+        for _ in range(wm._MAX_ATTEMPTS):
+            self.login("pw", "000000")
+        self.assertEqual(self.login("pw", hub.totp_code(self.SECRET, int(time.time() // 30))).status, 429)
+
+    def test_public_needs_a_code_and_a_real_certificate(self):
+        with mock.patch.object(hub, "PUBLIC_HOST", "x:1"), mock.patch.object(hub, "TOTP_SECRET", ""):
+            self.assertEqual(len(hub.hub_problems()), 2)
+        self.assertEqual(hub.hub_problems(), [])
+
+
+class TestRouting(HubCase):
+    def device(self, name, state, online=True):
+        did, _ = hub.add_device(name)
+        d = hub._device(did)
+        d.state = state
+        d.ws = mock.Mock(closed=False) if online else None
+        d.ask = mock.AsyncMock(return_value={"ok": True, "name": "p"})
+        return d
+
+    def test_same_name_on_two_devices_stays_separate(self):
+        s = {"name": "p", "project": "github.com/L/p"}
+        self.device("A", {"sessions": [s]})
+        self.device("B", {"sessions": [s]}, online=False)
+        rows = json.loads(run(hub.hub_sessions(self.req("GET", "/"))).body)
+        self.assertEqual([(r["name"], r["cwd"], r["online"]) for r in rows],
+                         [("a/p", "github.com/L/p", True), ("b/p", "github.com/L/p", False)])
+
+    def test_unknown_device_is_not_created_by_asking(self):
+        self.assertEqual(hub._split_session("ghost/x"), (None, "x"))
+        self.assertEqual(hub._split_session("noslash"), (None, ""))
+
+    def test_dialback_is_single_owner(self):
+        fut = asyncio.new_event_loop().create_future()
+        hub._dialbacks["r"] = ("a", fut)
+        for did, want in (("b", None), ("a", fut)):
+            r = self.req("GET", "/agent/terminal?id=r")
+            r["device"] = did
+            self.assertIs(hub._claim_dialback(r), want)
+
+    def test_local_only_when_unambiguous(self):
+        a, b = self.device("A", {}), self.device("B", {})
+        a.peer, b.peer = LAN, "192.168.50.21"
+        got = json.loads(run(hub.hub_devices(self.req("GET", "/"))).body)
+        self.assertEqual([d["local"] for d in got], [True, False])
+        b.peer = LAN
+        got = json.loads(run(hub.hub_devices(self.req("GET", "/"))).body)
+        self.assertEqual([d["local"] for d in got], [False, False])
+
+
+class TestMachineSide(HubCase):
+    def test_join_code_round_trip_and_rejects(self):
+        code = wm.encode_join("https://h:1", "tok", "")
+        self.assertEqual(wm.decode_join(code[:20] + "\n " + code[20:])["token"], "tok")
+        for bad in ("", "x", "webmux-join:!!", wm.encode_join("http://h", "t", ""),
+                    wm.encode_join("https://h/path", "t", ""), wm.encode_join("https://h", "", ""),
+                    wm.encode_join("https://h", "t", "not a cert")):
+            self.assertIsNone(wm.decode_join(bad), bad)
+
+    def test_the_hub_cannot_ask_for_anything_else(self):
+        self.assertEqual(sorted(wm._AGENT_OPS), ["close", "conversations", "create",
+                         "create_project", "progress", "sync", "terminal", "upload"])
+        ws = mock.Mock(closed=False, send_json=mock.AsyncMock())
+        run(wm._agent_answer(ws, None, None, "", {"op": "settings", "id": "1"}))
+        self.assertFalse(ws.send_json.call_args[0][0]["data"]["ok"])
+
+    def test_a_project_the_machine_does_not_have(self):
+        res = run(wm._op_create(None, None, "", {"project": "/etc", "fresh": True}))
+        self.assertFalse(res["ok"])
+
+    def test_tls_is_always_verified(self):
+        src = inspect.getsource(wm._agent_connect)
+        self.assertIn("create_default_context", src)
+        self.assertNotRegex(src, "CERT_NONE|check_hostname|ssl=False")
+
+    def test_remote_forms_are_one_project(self):
+        for u in ("git@github.com:Leo/x.git", "https://github.com/Leo/x/",
+                  "https://user:tok@github.com/Leo/x.git", "ssh://git@github.com:22/Leo/x"):
+            self.assertEqual(wm.normalize_remote(u), "github.com/Leo/x")
+        self.assertEqual(wm.normalize_remote("garbage"), "")
+
+
+class TestCloseSession(unittest.TestCase):
+    def close(self, session, force=False, alive=False):
+        keys = []
+        with mock.patch.object(wm, "get_tmux_sessions", return_value=[session]), \
+                mock.patch.object(wm, "_send_keys", side_effect=lambda *a: keys.append(a[1:])), \
+                mock.patch.object(wm, "_pid_alive", return_value=alive), \
+                mock.patch.object(wm, "RESTART_EXIT_TIMEOUT", 0.1), \
+                mock.patch.object(wm, "tmux_session_names", return_value=[]):
+            return run(wm.close_session("s", force)), keys
+
+    def test_busy_needs_force(self):
+        s = {"name": "s", "claude_pid": 1, "claude_status": "busy", "command": "zsh"}
+        res, keys = self.close(s)
+        self.assertTrue(res["busy"])
+        self.assertEqual(keys, [])
+        self.assertTrue(self.close(s, force=True)[0]["ok"])
+
+    def test_claude_that_will_not_exit_is_left_alone(self):
+        s = {"name": "s", "claude_pid": 1, "claude_status": "idle", "command": "zsh"}
+        res, keys = self.close(s, alive=True)
+        self.assertFalse(res["ok"])
+        self.assertNotIn(("exit", "Enter"), keys)
+
+    def test_another_program_is_not_typed_into(self):
+        res, keys = self.close({"name": "s", "claude_pid": None, "command": "vim"})
+        self.assertFalse(res["ok"])
+        self.assertEqual(keys, [])
+
+
+class TestAutoSync(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = Path(tmp.name).resolve()
+        env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        p = mock.patch.dict(os.environ, env)
+        p.start()
+        self.addCleanup(p.stop)
+        self.git(self.d, "init", "-q", "--bare", "-b", "main", "o.git")
+        self.git(self.d, "clone", "-q", "o.git", "a")
+        self.a, self.b = self.d / "a", self.d / "b"
+        self.git(self.a, "checkout", "-q", "-B", "main")
+        self.commit(self.a, "one")
+        self.git(self.a, "push", "-q", "-u", "origin", "main")
+        self.git(self.d, "clone", "-q", "o.git", "b")
+
+    def git(self, cwd, *a):
+        return subprocess.run(["git", "-C", str(cwd), *a], check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def commit(self, repo, name):
+        (repo / name).write_text(name)
+        self.git(repo, "add", name)
+        self.git(repo, "commit", "-q", "-m", name)
+
+    def test_push_then_update_the_other_machine(self):
+        self.commit(self.a, "two")
+        self.assertEqual(wm.autosync_repo(str(self.a)), "pushed")
+        self.assertEqual(wm.autosync_repo(str(self.b)), "updated")
+        self.assertTrue((self.b / "two").exists())
+        self.assertEqual(wm.autosync_repo(str(self.b)), "current")
+
+    def test_uncommitted_work_is_not_touched(self):
+        self.commit(self.a, "two")
+        wm.autosync_repo(str(self.a))
+        (self.b / "one").write_text("mine")
+        head = self.git(self.b, "rev-parse", "HEAD")
+        self.assertEqual(wm.autosync_repo(str(self.b)), "dirty")
+        self.assertEqual(((self.b / "one").read_text(), self.git(self.b, "rev-parse", "HEAD")),
+                         ("mine", head))
+
+    def test_diverged_busy_and_no_upstream_do_nothing(self):
+        self.commit(self.a, "two")
+        self.assertEqual(wm.autosync_repo(str(self.a), [str(self.a / "sub")]), "busy")
+        wm.autosync_repo(str(self.a))
+        self.commit(self.b, "three")
+        head = self.git(self.b, "rev-parse", "HEAD")
+        self.assertEqual(wm.autosync_repo(str(self.b)), "diverged")
+        self.assertEqual(self.git(self.b, "rev-parse", "HEAD"), head)
+        self.git(self.b, "checkout", "-q", "-b", "local-only")
+        self.assertEqual(wm.autosync_repo(str(self.b)), "no upstream")
+
+    def test_never_anything_stronger_than_a_fast_forward(self):
+        src = inspect.getsource(wm.autosync_repo)
+        self.assertNotRegex(src, r'"(commit|stash|rebase|reset|--force|-f)"')
+
+    def test_off_by_default(self):
+        self.assertIn('os.environ.get("WEBMUX_AUTOSYNC", "").lower() in', Path(wm.__file__).read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

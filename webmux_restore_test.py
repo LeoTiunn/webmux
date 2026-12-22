@@ -1892,8 +1892,9 @@ class TestEveryStateChangingRouteIsOriginGuarded(unittest.TestCase):
     def test_the_router_exposes_the_handlers_we_think_it_does(self):
         """If this list changes, the guard test below must have seen it."""
         self.assertEqual(self._post_handlers(), [
-            "api_create_project", "api_create_session", "api_groups", "api_restart_all",
-            "api_restore", "api_snapshot", "api_update", "api_upload", "handle_login",
+            "api_close_session", "api_create_project", "api_create_session", "api_groups",
+            "api_restart_all", "api_restore", "api_snapshot", "api_sync_session",
+            "api_update", "api_upload", "handle_hub_join", "handle_login",
             "handle_settings",
         ])
 

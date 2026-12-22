@@ -2,7 +2,7 @@
 """webmux — Browser-based tmux terminal client.
 Full xterm.js terminal emulator connected to tmux sessions via WebSocket."""
 
-__version__ = "2.3.3"
+__version__ = "2.4.0"
 
 import asyncio
 import base64
@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple  # noqa: F401
 from urllib.parse import urlparse
 
+import aiohttp
 from aiohttp import web
 
 CONFIG_DIR = Path.home() / ".config" / "webmux"
@@ -105,6 +106,9 @@ REMOTE_ALLOW = os.environ.get("WEBMUX_REMOTE_ALLOW", "").strip()
 # widens WHO may connect; it never decides where to listen, so the laptop landing
 # on a matching network elsewhere does not open a listener there.
 REMOTE_VPN = os.environ.get("WEBMUX_REMOTE_VPN", "").strip()
+# Set only by webmux_hub.py, which adds a second sign-in factor. webmux on a machine
+# has no setting for it and always refuses peers outside its networks.
+REMOTE_PUBLIC = False
 AUTH_USER = os.environ.get("WEBMUX_USER", "").strip() or "admin"
 AUTH_PASS_HASH = os.environ.get("WEBMUX_PASS_HASH", "").strip()
 SESSION_DAYS = max(1, _env_int("WEBMUX_SESSION_DAYS", 7))
@@ -156,6 +160,8 @@ def _allowed_network(value=None):
 
 def _peer_allowed(peer):
     # type: (Optional[str]) -> bool
+    if REMOTE_PUBLIC:
+        return True
     nets = [n for n in (_allowed_network(), _allowed_network(REMOTE_VPN) if REMOTE_VPN else None)
             if n is not None]
     try:
@@ -167,6 +173,10 @@ def _peer_allowed(peer):
 
 def _local_ipv4_addresses():
     # type: () -> List[str]
+    # A container has no ifconfig; the hub is told its address instead.
+    fixed = os.environ.get("WEBMUX_HUB_ADDR", "").strip()
+    if fixed:
+        return [fixed]
     try:
         out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.TimeoutExpired):
@@ -274,6 +284,10 @@ def _ca_constraint():
     return "IP:%s/%s" % (net.network_address, net.netmask) if net else None
 
 
+def _ca_subject():
+    return "/CN=webmux local CA (%s)" % _local_dns_name().split(".")[0]
+
+
 def _ensure_local_ca():
     """A CA that can sign ONLY for the home network and `*.local`.
 
@@ -290,7 +304,7 @@ def _ensure_local_ca():
     CA_DIR.chmod(0o700)
     r = _openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
                  "-keyout", str(key), "-out", str(crt), "-days", "3650",
-                 "-subj", "/CN=webmux local CA (%s)" % _local_dns_name().split(".")[0],
+                 "-subj", _ca_subject(),
                  "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
                  "-addext", "keyUsage=critical,keyCertSign,cRLSign",
                  "-addext", "nameConstraints=critical,permitted;%s,permitted;DNS:local"
@@ -564,6 +578,7 @@ def get_tmux_sessions():
         sessions.append({"name": name, "cwd": cwd, "status": status, "command": cmd,
                          "activity": activity, "branch": git_branch_for(cwd, now),
                          "conv_id": conv_id, "busy": (m.get("status") == "busy"),
+                         "claude_status": m.get("status", ""),
                          # restart-all waits for THIS process to exit before it
                          # relaunches, so it never opens the conversation twice.
                          "claude_pid": hit[0] if hit else None,
@@ -575,8 +590,9 @@ def get_tmux_sessions():
                          # conversation list instead.
                          "size": conv_size(cwd, conv_id)})
     # Prune conv-id cache entries whose pid is gone (using the same snapshot).
-    for dead in [p for p in _CONV_ID_CACHE if p not in procs]:
-        del _CONV_ID_CACHE[dead]
+    # Sweeps also run in worker threads, so copy before iterating.
+    for dead in [p for p in list(_CONV_ID_CACHE) if p not in procs]:
+        _CONV_ID_CACHE.pop(dead, None)
     return sessions
 
 
@@ -886,13 +902,21 @@ def create_session(name, directory, resume_id=None, fresh=False, claude_name=Non
         return {"ok": False, "error": str(e)}
 
 
+def leave_copy_mode(session_name):
+    # type: (str) -> None
+    """Back to the live bottom. In copy-mode typed characters are consumed as
+    copy-mode commands and wedge the pane. Ignored when not in copy-mode."""
+    try:
+        subprocess.run(["tmux", "send-keys", "-t", session_name, "-X", "cancel"],
+                       capture_output=True, text=True, timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def send_to_session(session_name, message):
     # type: (str, str) -> Dict
     try:
-        # Exit copy-mode first — otherwise send-keys chars are consumed as
-        # copy-mode commands and wedge the pane (ignored if not in copy-mode).
-        subprocess.run(["tmux", "send-keys", "-t", session_name, "-X", "cancel"],
-                       capture_output=True, text=True, timeout=5)
+        leave_copy_mode(session_name)
         subprocess.run(["tmux", "send-keys", "-l", "-t", session_name, message],
                        check=True, capture_output=True, text=True, timeout=5)
         subprocess.run(["tmux", "send-keys", "-t", session_name, "Enter"],
@@ -1258,6 +1282,10 @@ async def terminal_ws(request):
                         winsize = struct.pack("HHHH", ctrl["rows"], ctrl["cols"], 0, 0)
                         fcntl.ioctl(master_fd, termios.TIOCSWINSZ, winsize)
                         os.kill(pid, signal.SIGWINCH)
+                    elif ctrl.get("type") == "live":
+                        # Sent before typed text by clients with a separate input box
+                        # (ClaudeRemote), awaited so it lands before that text.
+                        await loop.run_in_executor(None, leave_copy_mode, session_name)
                 except (json.JSONDecodeError, KeyError, OSError):
                     try:
                         os.write(master_fd, msg.data.encode())
@@ -1541,6 +1569,7 @@ def session_meta():
             "name": o.get("name") or "",
             "status": o.get("status") or "",
             "pid": o.get("pid"),
+            "cwd": o.get("cwd") or "",
         }
     return meta
 
@@ -1836,7 +1865,7 @@ _PUBLIC_PATHS = ("/manifest.webmanifest", "/icon-192.png", "/icon-512.png",
 
 # Refused to a remote peer even when logged in: these change the server itself.
 _LOCAL_ONLY_PATHS = ("/settings", "/api/update", "/api/update/check",
-                     "/api/sessions/restart-all")
+                     "/api/sessions/restart-all", "/hub/join")
 
 
 @web.middleware
@@ -2083,7 +2112,7 @@ async def handle_settings(request):
         lines = env_file.read_text().splitlines() if env_file.exists() else []
         errors = _remote_settings_errors(data, lines)
         for key in ("WEBMUX_PORT", "WEBMUX_DEV_ROOT", "WEBMUX_CMD", "WEBMUX_RESTORE",
-                    "WEBMUX_REMOTE", "WEBMUX_REMOTE_PORT", "WEBMUX_REMOTE_ALLOW",
+                    "WEBMUX_AUTOSYNC", "WEBMUX_REMOTE", "WEBMUX_REMOTE_PORT", "WEBMUX_REMOTE_ALLOW",
                     "WEBMUX_REMOTE_VPN",
                     "WEBMUX_USER", "WEBMUX_SESSION_DAYS"):
             val = data.get(key, "")
@@ -2195,6 +2224,15 @@ def _settings_html(msg=""):
     c_restore = cfg.get("WEBMUX_RESTORE", "on").lower() not in ("0", "off", "false", "no")
     restore_cls = "settings-toggle on" if c_restore else "settings-toggle"
     restore_val = "on" if c_restore else "off"
+    c_sync = cfg.get("WEBMUX_AUTOSYNC", "").lower() in ("1", "on", "true", "yes")
+    sync_cls = "settings-toggle on" if c_sync else "settings-toggle"
+    sync_val = "on" if c_sync else "off"
+    hub_url = _read_json(HUB_FILE, {}).get("url", "")
+    hub_status = "not joined"
+    if hub_url:
+        # ?here= tells the hub page which device this browser is sitting on.
+        hub_status = '<a href="%s/?here=%s" style="color:#e8a849">%s</a>: %s' % (
+            esc(hub_url), esc(_agent_status["device"]), esc(hub_url), esc(_agent_status["state"]))
     c_dev_root = cfg.get("WEBMUX_DEV_ROOT", str(DEV_ROOT))
     c_remote = cfg.get("WEBMUX_REMOTE", "").lower() in ("1", "true", "yes", "on")
     remote_cls = "settings-toggle on" if c_remote else "settings-toggle"
@@ -2315,6 +2353,13 @@ def _settings_html(msg=""):
       onclick="var v=this.classList.toggle('on'); this.previousElementSibling.value=v?'on':'off'"></button>
     <span class="settings-suffix">bring sessions back after a reboot</span>
   </div>
+  <div class="settings-row">
+    <span class="settings-label">Auto-sync</span>
+    <input type="hidden" name="WEBMUX_AUTOSYNC" value="%s">
+    <button type="button" class="%s"
+      onclick="var v=this.classList.toggle('on'); this.previousElementSibling.value=v?'on':'off'"></button>
+    <span class="settings-suffix">pull and push committed work of open projects</span>
+  </div>
   <div class="settings-section">Remote Access</div>
   <div class="settings-row">
     <span class="settings-label">Enable</span>
@@ -2371,6 +2416,15 @@ def _settings_html(msg=""):
   <div class="settings-hint">Only devices on the allowed network or the VPN client range
   can connect, and only after signing in. Settings and updates stay on this machine.</div>
   <button class="settings-btn" type="submit">Save</button>
+  </form>
+
+  <div class="settings-section">Hub</div>
+  <form method="POST" action="/hub/join">
+  <div class="settings-row">
+    <input class="settings-input" name="join" placeholder="join code from the hub; empty = leave" autocomplete="off">
+    <button class="settings-btn-sm" type="submit">Join</button>
+  </div>
+  <div class="settings-hint">%s</div>
   </form>
 
   <div class="settings-section">Updates</div>
@@ -2522,9 +2576,10 @@ function loadDir(path) {
 </script>
 </body></html>""" % (
         msg, c_port, esc(c_dev_root), esc(c_cmd), restore_val, restore_cls,
+        sync_val, sync_cls,
         remote_val, remote_cls, esc(remote_status), esc(c_remote_port), esc(c_allow),
         esc(c_vpn),
-        esc(c_user), pass_hint, esc(c_days), esc(c_cert), esc(c_key),
+        esc(c_user), pass_hint, esc(c_days), esc(c_cert), esc(c_key), hub_status,
     )
 
 # App icons: an amber W on dark, drawn programmatically. base64 PNG.
@@ -3036,6 +3091,33 @@ HTML = r"""<!DOCTYPE html>
   body.light .sidebar-logo { background: #2a2826; border-color: #3a3835; }
   .sidebar-title { font-size: 18px; font-weight: 600; letter-spacing: -0.02em; }
   .sidebar-subtitle { font-size: 12px; color: var(--text-muted); margin-top: 1px; }
+
+  /* --- Device rack (hub only) --- one line per machine, like status LEDs on a
+     rack: lit = connected, amber pulse = Claude working, unlit = not connected. */
+  #device-rack { display: none; padding: 8px 8px 10px; border-bottom: 1px solid var(--border); }
+  #device-rack.on { display: block; }
+  .device-row {
+    display: flex; align-items: center; gap: 10px; width: 100%;
+    min-height: 34px; padding: 6px 10px; border: 0; border-radius: 8px;
+    background: none; color: var(--text); font: 500 14px var(--font);
+    text-align: left; cursor: pointer; transition: background 0.12s;
+  }
+  .device-row:hover { background: var(--bg-sidebar-hover); }
+  .device-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .device-row.sel { background: var(--bg-sidebar-active); box-shadow: inset 2px 0 0 var(--accent); }
+  .device-lamp { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--green);
+    box-shadow: 0 0 6px var(--green-dim); }
+  .device-row.working .device-lamp { background: var(--accent); animation: lamp 1.8s ease-in-out infinite; }
+  .device-row.all .device-lamp { visibility: hidden; }
+  .device-row.off { color: var(--text-muted); font-weight: 400; }
+  .device-row.off .device-lamp { background: none; box-shadow: inset 0 0 0 1.5px var(--text-muted); }
+  .device-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .device-local { font: 500 10px var(--mono); letter-spacing: 0.04em; color: var(--accent);
+    background: var(--accent-dim); border-radius: 4px; padding: 2px 6px; flex-shrink: 0; }
+  .device-note { margin-left: auto; font: 400 11px var(--mono); color: var(--text-muted); flex-shrink: 0; }
+  @keyframes lamp { 50% { opacity: 0.35; } }
+  @media (prefers-reduced-motion: reduce) { .device-row.working .device-lamp { animation: none; } }
+  @media (pointer: coarse) { .device-row { min-height: 44px; } }
 
   .sidebar-section {
     padding: 8px 12px 4px 12px;
@@ -3625,9 +3707,10 @@ HTML = r"""<!DOCTYPE html>
     <div class="sidebar-logo">W</div>
     <div style="flex:1">
       <div class="sidebar-title">webmux</div>
-      <div class="sidebar-subtitle">tmux in your browser</div>
+      <div class="sidebar-subtitle" id="sidebar-subtitle">tmux in your browser</div>
     </div>
   </div>
+  <div id="device-rack" role="group" aria-label="Devices"></div>
   <div class="sidebar-section">
     <span>Projects</span>
     <!-- Always visible, unlike the hover-only font controls beside them: a phone
@@ -3691,6 +3774,11 @@ HTML = r"""<!DOCTYPE html>
          lets it collapse to nothing on a narrow screen instead of eating the
          scroll width and pushing the controls out of reach. -->
     <span class="status-spacer"></span>
+    <span id="session-actions" style="display:none">
+      <span class="upload-btn" onclick="openProgress()" title="Project progress (progress/NOW.md)">progress</span>
+      <span class="upload-btn" id="sync-btn" onclick="syncActive()" title="Run /sync in this session">sync</span>
+      <span class="upload-btn" onclick="closeActive()" title="Exit Claude and close this session">close</span>
+    </span>
     <span class="upload-btn" onclick="document.getElementById('file-input').click()" title="Attach files"><svg viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg><span class="btn-label">attach</span></span>
     <span class="font-controls">
       <span class="font-btn" onclick="changeFontSize(-1)" title="Smaller (Ctrl+-)">A-</span>
@@ -3721,6 +3809,10 @@ HTML = r"""<!DOCTYPE html>
       <span class="modal-close" onclick="closeNewProject()">&times;</span>
     </div>
     <div class="np-body">
+      <div class="np-device" style="display:none;margin-bottom:16px">
+        <label class="np-label" for="np-device">Device</label>
+        <select class="np-input" id="np-device"></select>
+      </div>
       <label class="np-label" for="np-input">Project name</label>
       <input class="np-input" id="np-input" placeholder="org/name  or  name" autocomplete="off" spellcheck="false"
              onkeydown="if(event.key==='Enter')submitNewProject();if(event.key==='Escape')closeNewProject()"
@@ -3745,6 +3837,10 @@ HTML = r"""<!DOCTYPE html>
            from Claude Code's own session registry, and Claude overwrites whatever
            was passed at creation (its auto-title, or /rename). So asking for a
            name here only ever produced a value that got discarded. -->
+      <div class="np-device" style="display:none;margin-bottom:16px">
+        <label class="np-label" for="ns-device">Device</label>
+        <select class="np-input" id="ns-device" onchange="warnSharedDir()"></select>
+      </div>
       <label class="np-label" for="ns-branch">Git branch <span style="opacity:.6;text-transform:none;font-weight:400">(optional — checkout / create)</span></label>
       <input class="np-input" id="ns-branch" placeholder="blank = current branch" autocomplete="off" spellcheck="false"
              onkeydown="if(event.key==='Enter')submitNewSession();if(event.key==='Escape')closeNewSession()" />
@@ -3766,8 +3862,20 @@ HTML = r"""<!DOCTYPE html>
     <div class="modal-list" id="rp-list"></div>
     <div class="np-actions">
       <button class="np-btn np-cancel" onclick="closeResumePicker()">Cancel</button>
+      <button class="np-btn np-cancel" id="rp-progress" style="display:none" onclick="openProgress(rpCwd)">Progress</button>
       <button class="np-btn np-create" onclick="rpNewSession()">New session</button>
     </div>
+  </div>
+</div>
+
+<div class="modal-overlay" id="pg-modal" style="z-index:300" onclick="if(event.target===this)closeProgress()">
+  <div class="modal-card">
+    <div class="modal-header">
+      <span class="modal-title" id="pg-title">Progress</span>
+      <span class="modal-close" onclick="closeProgress()">&times;</span>
+    </div>
+    <div class="np-hint" id="pg-when" style="padding:0 20px 8px"></div>
+    <div class="modal-list" id="pg-text" style="white-space:pre-wrap;overflow-wrap:anywhere;padding:0 20px 20px;font-size:13px;line-height:1.5"></div>
   </div>
 </div>
 
@@ -3783,8 +3891,13 @@ HTML = r"""<!DOCTYPE html>
 </div>
 
 <script>
+// Rewritten to true when a hub serves this page. A hub answers the same API for
+// every joined device: session names become "<device>/<name>" and a project's cwd
+// becomes its key, so nearly everything below is unaware of the difference.
+var HUB = false;
 var activeSession = null;
 var sessions = [];
+var devices = [];
 
 // --- Font Size ---
 // ONE source of truth: same key, same default, same behaviour on every device.
@@ -4213,6 +4326,7 @@ function connectSession(name, isRetry) {
   historyTotal = 0;
   location.hash = encodeURIComponent(name);
   renderSessions();
+  updateSessionButtons();
 
   document.getElementById('no-session').style.display = 'none';
   document.getElementById('terminal-container').style.display = 'block';
@@ -4287,6 +4401,8 @@ function loadSessions() {
     .then(function(data) {
       sessions = data;
       renderSessions();
+      renderDevices();
+      updateSessionButtons();
       // Keep an open resume picker in step with the poll, so a session that
       // starts/dies while you're looking at it doesn't show a stale row.
       if (rpCwd) renderResumePicker();
@@ -4294,7 +4410,7 @@ function loadSessions() {
         var hash = decodeURIComponent(location.hash.slice(1));
         var last = localStorage.getItem('webmux-last-session') || '';
         var target = hash || last;
-        var found = sessions.some(function(s) { return s.name === target; });
+        var found = sessions.some(function(s) { return s.name === target && s.online !== false; });
         if (found) connectSession(target);
       }
     });
@@ -4316,7 +4432,7 @@ function projName(cwd) { return cwd.replace(/\/+$/, '').split('/').pop() || cwd;
 function buildProjects() {
   var byCwd = {};
   var list = [];
-  sessions.forEach(function(s) {
+  visibleSessions().forEach(function(s) {
     if (!byCwd[s.cwd]) { byCwd[s.cwd] = {cwd: s.cwd, name: projName(s.cwd), live: []}; list.push(byCwd[s.cwd]); }
     byCwd[s.cwd].live.push(s);
   });
@@ -4425,6 +4541,181 @@ function mapLiveToConv(live, convs) {
 
 var dragSrcCwd = null;
 
+// --- Devices, git state, and actions on the attached session ---
+
+function deviceLabel(s) {
+  if (!s.device_name || (deviceFilter && s.online !== false)) return '';
+  return esc(s.device_name) + (s.online === false
+    ? ' (offline' + (s.last_seen ? ', ' + timeAgo(s.last_seen) : '') + ')' : '');
+}
+function isOffline(name) {
+  var s = sessions.find(function(x) { return x.name === name; });
+  return !!s && s.online === false;
+}
+function sessionState(s) {
+  if (!HUB || s.online === false || !s.claude_status) return '';
+  return s.claude_status === 'busy' ? 'working' : esc(s.claude_status);
+}
+function gitLabel(g) {
+  if (!g) return '';
+  return [g.dirty ? g.dirty + ' uncommitted' : '', g.ahead ? g.ahead + ' unpushed' : '',
+          g.behind ? g.behind + ' behind' : '', g.stash ? g.stash + ' stashed' : '']
+    .filter(Boolean).join(' · ');
+}
+
+function activeInfo() {
+  return sessions.find(function(s) { return s.name === activeSession; }) || null;
+}
+// Close and sync sit in the bar of the session you are looking at, never in the
+// list: a one-click action on a 50-row list is a mis-tap waiting to happen.
+function updateSessionButtons() {
+  if (!HUB) return;
+  var s = activeInfo();
+  document.getElementById('session-actions').style.display = HUB && s && s.online !== false ? '' : 'none';
+  document.getElementById('sync-btn').style.display =
+    s && s.claude_status === 'idle' ? '' : 'none';
+}
+function postJSON(url, body) {
+  return fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'},
+                     body: JSON.stringify(body)})
+    .then(function(r) { return r.json(); })
+    .catch(function() { return {ok: false, error: 'no answer from the server'}; });
+}
+function closeActive(force) {
+  var name = activeSession;
+  if (!name) return;
+  if (!force && !confirm('Close "' + name + '"?\n\nClaude exits normally and the conversation is kept.')) return;
+  setConnStatus('closing...', false);
+  cancelReconnect();
+  postJSON('/api/sessions/close', {session: name, force: !!force}).then(function(d) {
+    if (d.busy) {
+      setConnStatus('connected', true);
+      if (confirm('Claude is still working in "' + name + '". Close it anyway?')) closeActive(true);
+      return;
+    }
+    if (!d.ok) {
+      setConnStatus(wsConnected ? 'connected' : 'disconnected', wsConnected);
+      alert('Not closed: ' + (d.error || 'unknown'));
+      return;
+    }
+    if (activeSession === name) {
+      cancelReconnect();
+      activeSession = null;
+      if (ws) { ws.onclose = null; ws.close(); ws = null; wsConnected = false; }
+      localStorage.removeItem('webmux-last-session');
+      history.replaceState(null, '', location.pathname);
+      document.getElementById('terminal-container').style.display = 'none';
+      document.getElementById('no-session').style.display = '';
+      document.getElementById('conn-session').textContent = '—';
+      setConnStatus('closed', false);
+      updateSessionButtons();
+    }
+    loadSessions();
+  });
+}
+function syncActive() {
+  if (!activeSession) return;
+  postJSON('/api/sessions/sync', {session: activeSession}).then(function(d) {
+    if (!d.ok) alert('Not synced: ' + (d.error || 'unknown'));
+  });
+}
+function openProgress(cwd) {
+  if (!cwd) { var s = activeInfo(); cwd = s && s.cwd; }
+  if (!cwd) return;
+  var body = document.getElementById('pg-text'), when = document.getElementById('pg-when');
+  document.getElementById('pg-title').textContent = projName(cwd) + ' progress';
+  body.textContent = 'Loading…';
+  when.textContent = '';
+  document.getElementById('pg-modal').classList.add('open');
+  fetch('/api/progress?cwd=' + encodeURIComponent(cwd))
+    .then(function(r) { return r.json(); })
+    .then(function(d) {
+      body.textContent = d.text || 'This project has no progress/NOW.md.';
+      when.textContent = d.text ? ['updated ' + timeAgo(d.updated),
+        d.device_name ? 'from ' + d.device_name : ''].filter(Boolean).join(' · ') : '';
+    })
+    .catch(function() { body.textContent = 'Could not load.'; });
+}
+function closeProgress() { document.getElementById('pg-modal').classList.remove('open'); }
+
+// Fill a device <select>, online devices only. Hidden without a hub. `only` limits
+// it to devices that have the project.
+function fillDevices(id, only) {
+  var sel = document.getElementById(id);
+  sel.parentNode.style.display = HUB ? '' : 'none';
+  if (!HUB) return;
+  var last = localStorage.getItem('webmux-device');
+  sel.innerHTML = '';
+  devices.forEach(function(d) {
+    if (!d.online || (only && only.indexOf(d.id) === -1)) return;
+    var o = document.createElement('option');
+    o.value = d.id;
+    o.textContent = d.name;
+    o.selected = d.id === last;
+    sel.appendChild(o);
+  });
+}
+function chosenDevice(id) {
+  if (!HUB) return undefined;
+  var v = document.getElementById(id).value;
+  if (v) localStorage.setItem('webmux-device', v);
+  return v;
+}
+function loadDevices() {
+  return fetch('/api/devices').then(function(r) { return r.json(); })
+    .then(function(d) { devices = d; renderDevices(); }).catch(function() {});
+}
+
+// Which device's sessions the list shows; '' = all of them.
+var deviceFilter = localStorage.getItem('webmux-device-filter') || '';
+function visibleSessions() {
+  return deviceFilter ? sessions.filter(function(s) { return s.device === deviceFilter; }) : sessions;
+}
+function renderDevices() {
+  if (!HUB) return;
+  if (deviceFilter && !devices.some(function(d) { return d.id === deviceFilter; })) deviceFilter = '';
+  // The hub can tell which device this browser is on, unless several share one
+  // address (NAT). The link in that Mac's own Settings (?here=) settles it.
+  var here = localStorage.getItem('webmux-here') || '';
+  var known = devices.some(function(d) { return d.id === here; });
+  var list = devices.map(function(d) {
+    var mine = sessions.filter(function(s) { return s.device === d.id; });
+    return {id: d.id, name: d.name, online: d.online, count: mine.length,
+            local: known ? d.id === here : d.local,
+            working: d.online && mine.some(function(s) { return s.busy; }),
+            seen: d.last_seen};
+  });
+  list.sort(function(a, b) {
+    return (b.local ? 1 : 0) - (a.local ? 1 : 0) || (b.online ? 1 : 0) - (a.online ? 1 : 0)
+      || a.name.localeCompare(b.name);
+  });
+  var up = list.filter(function(d) { return d.online; }).length;
+  document.getElementById('sidebar-subtitle').textContent =
+    up + ' of ' + list.length + ' connected';
+  var rack = document.getElementById('device-rack');
+  rack.classList.add('on');
+  rack.innerHTML = '';
+  [{id: '', name: 'All devices', online: true, count: sessions.length, all: true}].concat(list)
+    .forEach(function(d) {
+      var b = document.createElement('button');
+      b.className = 'device-row' + (d.all ? ' all' : '') + (d.online ? '' : ' off') +
+        (d.working ? ' working' : '') + (d.id === deviceFilter ? ' sel' : '');
+      b.setAttribute('aria-pressed', d.id === deviceFilter);
+      b.innerHTML = '<span class="device-lamp"></span><span class="device-name">' + esc(d.name) + '</span>' +
+        (d.local ? '<span class="device-local">Local</span>' : '') +
+        '<span class="device-note">' + (d.online ? d.count : d.seen ? timeAgo(d.seen) : 'never') + '</span>';
+      b.title = d.all ? '' : d.online ? (d.working ? 'Connected, Claude is working' : 'Connected')
+                                      : 'Not connected';
+      b.onclick = function() {
+        deviceFilter = d.id;
+        localStorage.setItem('webmux-device-filter', d.id);
+        renderDevices();
+        renderSessions();
+      };
+      rack.appendChild(b);
+    });
+}
+
 // A session-history row (Layer 2). `liveName` is the tmux session name if this
 // conversation is currently running (else null → resume on click).
 function makeHistoryRow(cwd, c, liveName) {
@@ -4435,7 +4726,7 @@ function makeHistoryRow(cwd, c, liveName) {
     var s = sessions.find(function(x) { return x.name === liveName; });
     return !!(s && isActiveRecently(s.activity));
   })();
-  el.className = 'session-item nested hist' + (isAttached ? ' active' : '') + (isLive ? ' live' : '') + (isRecent ? ' recent' : '') + (isLive ? '' : ' dead');
+  el.className = 'session-item nested hist' + (isAttached ? ' active' : '') + (isLive ? ' live' : '') + (isRecent ? ' recent' : '') + (isLive && !isOffline(liveName) ? '' : ' dead');
   // Title priority: Claude Code's own session name (set via /rename) → webmux
   // display name (for ended sessions Claude can't rename) → summary → the live
   // tmux session name (the name the user typed when creating it, before Claude
@@ -4457,10 +4748,14 @@ function makeHistoryRow(cwd, c, liveName) {
   // genuinely indistinguishable. It's the only guaranteed-unique thing we have,
   // and in the meta line rather than the title so row height doesn't change.
   var hash = (c.id && c.id.length >= 8 && c.id !== title) ? c.id.slice(0, 8) : '';
-  var meta = [timeAgo(c.mtime), branch ? esc(branch) : '', c.size ? humanSize(c.size) : '', hash]
+  var live = isLive ? sessions.find(function(x) { return x.name === liveName; }) : null;
+  var where = live ? deviceLabel(live) : '';
+  var state = live ? sessionState(live) : '';
+  var meta = [where, state, timeAgo(c.mtime), branch ? esc(branch) : '',
+              live ? gitLabel(live.git) : '', c.size ? humanSize(c.size) : '', hash]
     .filter(Boolean).join(' · ');
   // Full-text tooltip meta: absolute date + branch + size (size = how much work).
-  var tipMeta = [fmtDate(c.mtime), branch ? esc(branch) : '', c.size ? humanSize(c.size) : '', hash]
+  var tipMeta = [where, fmtDate(c.mtime), branch ? esc(branch) : '', c.size ? humanSize(c.size) : '', hash]
     .filter(Boolean).join(' · ');
   // No row actions. The × used to kill a live session (`tmux kill-session`) or
   // delete a conversation's transcript, and BOTH were removed deliberately:
@@ -4479,6 +4774,7 @@ function makeHistoryRow(cwd, c, liveName) {
     '</div>';
   var info = el.querySelector('.session-info');
   info.onclick = function() {
+    if (liveName && isOffline(liveName)) return;   // asleep: last known state only
     if (liveName) connectSession(liveName);
     else resumeConversation(cwd, c.id);
   };
@@ -4667,7 +4963,9 @@ function renderProjectList(projects, container, category) {
 // attach to the most-recently-active one. Otherwise resume the newest conversation.
 function openLatestSession(p) {
   if (p.live && p.live.length) {
-    var latest = p.live.slice().sort(function(a, b) {
+    var awake = p.live.filter(function(s) { return s.online !== false; });
+    if (!awake.length) return;
+    var latest = awake.sort(function(a, b) {
       return (b.activity || 0) - (a.activity || 0);
     })[0];
     connectSession(latest.name);
@@ -4884,22 +5182,22 @@ function filterProjects() {
   var list = document.getElementById('modal-list');
   list.innerHTML = '';
   allProjects.forEach(function(p) {
-    if (q && (p.org + '/' + p.name).toLowerCase().indexOf(q) === -1) return;
+    if (q && (p.org + '/' + p.name + ' ' + (p.device_name || '')).toLowerCase().indexOf(q) === -1) return;
     var el = document.createElement('div');
     el.className = 'project-item';
     el.innerHTML = '<div><div class="project-name">' + esc(p.name) + '</div>' +
-      '<div class="project-org">' + esc(p.org) + '</div></div>';
-    el.onclick = function() { doCreate(p.name, p.path); };
+      '<div class="project-org">' + esc([p.org, p.device_name].filter(Boolean).join(' · ')) + '</div></div>';
+    el.onclick = function() { doCreate(p.name, p.path, p.device); };
     list.appendChild(el);
   });
 }
 
-function doCreate(name, path) {
+function doCreate(name, path, device) {
   closeModal();
   fetch('/api/sessions/create', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({name: name, directory: path})
+    body: JSON.stringify({name: name, directory: path, device: device})
   })
   .then(function(r) { return r.json(); })
   .then(function(data) {
@@ -4908,6 +5206,8 @@ function doCreate(name, path) {
         loadSessions();
         setTimeout(function() { connectSession(data.name); }, 500);
       }, 1000);
+    } else {
+      alert('Open failed: ' + (data.error || 'unknown'));
     }
   });
 }
@@ -4971,16 +5271,16 @@ function resumePickerSource(cwd) {
   var sizeByConv = {};
   if (convs) convs.forEach(function(c) { sizeByConv[c.id] = c.size || 0; });
   // Join the row's metadata line: branch · when · size (each part optional).
-  var meta = function(branch, when, size) {
-    return [branch, when, humanSize(size)].filter(Boolean).join('  ·  ');
+  var meta = function(branch, when, size, device) {
+    return [device, branch, when, humanSize(size)].filter(Boolean).join('  ·  ');
   };
   sessions.forEach(function(s) {
-    if (s.cwd !== cwd) return;
+    if (s.cwd !== cwd || s.online === false) return;
     if (s.conv_id) liveConvs[s.conv_id] = true;
     out.push({kind: 'live', name: s.name,
               label: s.claude_name || s.name,
               sub: meta(s.branch, timeAgo(s.activity || 0),
-                        s.conv_id ? sizeByConv[s.conv_id] : 0),
+                        s.conv_id ? sizeByConv[s.conv_id] : 0, s.device_name),
               busy: !!s.busy, attached: s.name === activeSession});
   });
   if (convs === undefined) return {items: out, loading: true};
@@ -4988,7 +5288,7 @@ function resumePickerSource(cwd) {
     if (liveConvs[c.id]) return;   // already shown as a live row
     out.push({kind: 'past', cwd: cwd, id: c.id,
               label: c.claude_name || c.summary || c.id.slice(0, 8),
-              sub: meta(c.branch, timeAgo(c.mtime), c.size)});
+              sub: meta(c.branch, timeAgo(c.mtime), c.size, c.device_name)});
   });
   return {items: out, loading: false};
 }
@@ -5034,12 +5334,14 @@ function renderResumePicker() {
   }
 }
 
-function newSessionInProject(cwd) {
-  nsCwd = cwd;
-  document.getElementById('ns-branch').value = '';
-  // Warn if other sessions are already live here — a branch checkout in the
-  // shared working dir would switch THEM too (plain git, one branch per dir).
-  var liveHere = sessions.filter(function(s) { return s.cwd === cwd; });
+// Warn if other sessions are already live here — a branch checkout in the shared
+// working dir would switch THEM too (plain git, one branch per dir). Another
+// device has its own working dir, so only the chosen one counts.
+function warnSharedDir() {
+  var dev = document.getElementById('ns-device').value;
+  var liveHere = sessions.filter(function(s) {
+    return s.cwd === nsCwd && (!HUB || s.device === dev);
+  });
   var warn = document.getElementById('ns-warn');
   if (liveHere.length > 0) {
     warn.style.display = '';
@@ -5048,6 +5350,21 @@ function newSessionInProject(cwd) {
   } else {
     warn.style.display = 'none';
   }
+}
+
+function newSessionInProject(cwd) {
+  nsCwd = cwd;
+  document.getElementById('ns-branch').value = '';
+  warnSharedDir();
+  if (HUB) {
+    // Only devices that hold this project: a hub never clones one for you.
+    fetch('/api/projects').then(function(r) { return r.json(); }).then(function(ps) {
+      var ids = ps.filter(function(p) { return p.path === cwd; }).map(function(p) { return p.device; });
+      sessions.forEach(function(s) { if (s.cwd === cwd) ids.push(s.device); });
+      fillDevices('ns-device', ids);
+      warnSharedDir();
+    });
+  } else { fillDevices('ns-device'); }
   document.getElementById('ns-modal').classList.add('open');
   setTimeout(function() { document.getElementById('ns-branch').focus(); }, 40);
 }
@@ -5061,6 +5378,7 @@ function submitNewSession() {
   if (!nsCwd) return;
   var cwd = nsCwd;
   var branch = document.getElementById('ns-branch').value.trim();
+  var device = chosenDevice('ns-device');
   closeNewSession();
   // The tmux name is derived from the project directory — it only has to be
   // unique and shell-safe. The name you actually READ in the sidebar comes from
@@ -5073,7 +5391,7 @@ function submitNewSession() {
   fetch('/api/sessions/create', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({name: name, directory: cwd, fresh: true,
-      branch: branch || null})
+      branch: branch || null, device: device})
   }).then(function(r) { return r.json(); }).then(function(data) {
     if (data.ok) {
       setTimeout(function() {
@@ -5088,11 +5406,12 @@ function submitNewSession() {
 
 // Create a brand-new project directory under Developer, then open a session in it.
 function newProject() {
-  fetch('/api/dev-root').then(function(r) { return r.json(); }).then(function(d) {
+  if (!HUB) fetch('/api/dev-root').then(function(r) { return r.json(); }).then(function(d) {
     if (d && d.label) { DEV_ROOT_LABEL = d.label; updateNewProjectHint(); }
   }).catch(function() {});
   var input = document.getElementById('np-input');
   input.value = '';
+  fillDevices('np-device');
   updateNewProjectHint();
   document.getElementById('np-modal').classList.add('open');
   setTimeout(function() { input.focus(); }, 50);
@@ -5118,16 +5437,17 @@ function updateNewProjectHint() {
 function submitNewProject() {
   var name = document.getElementById('np-input').value.trim();
   if (!name) return;
+  var device = chosenDevice('np-device');
   closeNewProject();
   fetch('/api/projects/create', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({name: name})
+    body: JSON.stringify({name: name, device: device})
   })
   .then(function(r) { return r.json(); })
   .then(function(data) {
     if (data.ok) {
-      doCreate(data.session, data.path);
+      doCreate(data.session, data.path, device);
     } else {
       alert('Create project failed: ' + (data.error || 'unknown'));
     }
@@ -5385,6 +5705,7 @@ function paletteSource() {
     var liveMap = convs ? mapLiveToConv(p.live, convs) : {byConv: {}, leftover: p.live.map(function(s){return s;})};
     // Live sessions (mapped to a conv or leftover) — these are attach-able now.
     p.live.forEach(function(s) {
+      if (s.online === false) return;
       // Prefer the Claude session name (from the matched conversation) over the
       // raw tmux name when we have history loaded.
       var cn = null;
@@ -5394,7 +5715,7 @@ function paletteSource() {
       }
       out.push({ name: s.name, kind: 'live',
         label: (cn || s.name),
-        sub: p.name + (s.branch ? '  ·  ' + s.branch : ''),
+        sub: p.name + (s.device_name ? '  ·  ' + s.device_name : '') + (s.branch ? '  ·  ' + s.branch : ''),
         attached: s.name === activeSession });
     });
     // Past conversations — resume-able.
@@ -5403,7 +5724,7 @@ function paletteSource() {
         if (liveMap.byConv[c.id]) return; // already shown as live
         out.push({ name: null, kind: 'past', cwd: p.cwd, id: c.id,
           label: (c.claude_name || (groupCfg.names && groupCfg.names[c.id]) || c.summary || c.id.slice(0,8)),
-          sub: p.name + '  ·  ' + timeAgo(c.mtime) });
+          sub: p.name + (c.device_name ? '  ·  ' + c.device_name : '') + '  ·  ' + timeAgo(c.mtime) });
       });
     }
   });
@@ -5506,11 +5827,13 @@ document.getElementById('rp-modal').addEventListener('click', function(e) {
 function uploadFiles(files) {
   if (!files.length || !activeSession) return;
   var form = new FormData();
-  form.append('session', activeSession);
+  // On a hub the file goes to the device the session is on.
+  var cut = HUB ? activeSession.indexOf('/') : -1;
+  form.append('session', activeSession.slice(cut + 1));
   for (var i = 0; i < files.length; i++) {
     form.append('files', files[i]);
   }
-  fetch('/api/upload', { method: 'POST', body: form })
+  fetch('/api/upload' + (cut > 0 ? '?device=' + encodeURIComponent(activeSession.slice(0, cut)) : ''), { method: 'POST', body: form })
     .then(function(r) {
       if (!r.ok) { return r.text().then(function(t) { throw new Error('HTTP ' + r.status + ' ' + t.slice(0,120)); }); }
       return r.json();
@@ -5567,8 +5890,27 @@ fetch('/api/groups').then(function(r) { return r.json(); }).then(function(g) {
 setInterval(loadSessions, 3000);
 // Snapshot state changes slowly (server re-snapshots every 60s) — no need to
 // poll it as often as the session list.
-refreshRestoreBtn();
-setInterval(refreshRestoreBtn, 30000);
+if (HUB) {
+  // Restart and restore belong to each machine; a hub has devices, not settings.
+  document.getElementById('restart-all-btn').style.display = 'none';
+  var gear = document.querySelector('a[href="/settings"]');
+  gear.href = '/devices';
+  gear.title = 'Devices';
+  document.getElementById('rp-progress').style.display = '';
+  // On a phone the drawer starts closed. Here it is the device picker, so open it
+  // until something is attached.
+  if (isSidebarOverlay()) document.getElementById('sidebar').classList.remove('collapsed');
+  var hereParam = new URLSearchParams(location.search).get('here');
+  if (hereParam) {
+    localStorage.setItem('webmux-here', hereParam);
+    history.replaceState(null, '', location.pathname + location.hash);
+  }
+  loadDevices().then(function() { if (!devices.length) location.href = '/devices'; });
+  setInterval(loadDevices, 5000);
+} else {
+  refreshRestoreBtn();
+  setInterval(refreshRestoreBtn, 30000);
+}
 
 // Keep the app inside the area the keyboard ISN'T covering.
 //
@@ -5599,6 +5941,598 @@ if (window.visualViewport && window.matchMedia('(pointer: coarse)').matches) {
 </html>"""
 
 
+# --- Git status, project identity, progress ------------------------------------
+
+_GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+_GIT_STATUS_TTL = 15.0
+_PROJECT_KEY_TTL = 300.0
+_git_status_cache = {}   # type: Dict[str, Tuple[float, Optional[Dict]]]
+_project_key_cache = {}  # type: Dict[str, Tuple[float, str]]
+
+
+def _git_in(cwd, *args, **kw):
+    """Run git in a project directory; (returncode, stdout). Never prompts."""
+    try:
+        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True,
+                           timeout=kw.get("timeout", 5), env=dict(os.environ, **_GIT_ENV))
+        return r.returncode, r.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, ""
+
+
+def parse_git_status(out):
+    # type: (str) -> Dict
+    """`git status --porcelain=v2 --branch --show-stash` → counts."""
+    st = {"dirty": 0, "ahead": 0, "behind": 0, "stash": 0, "upstream": False, "branch": ""}
+    for line in out.splitlines():
+        if line.startswith("# branch.ab "):
+            m = re.match(r"# branch\.ab \+(\d+) -(\d+)", line)
+            if m:
+                st["upstream"] = True
+                st["ahead"], st["behind"] = int(m.group(1)), int(m.group(2))
+        elif line.startswith("# branch.head "):
+            head = line.split(" ", 2)[2]
+            st["branch"] = "" if head == "(detached)" else head
+        elif line.startswith("# stash "):
+            st["stash"] = int(line.split()[2])
+        elif line and not line.startswith("#"):
+            st["dirty"] += 1
+    return st
+
+
+def git_status_for(cwd, now, fresh=False):
+    # type: (str, float, bool) -> Optional[Dict]
+    """Uncommitted / unpushed counts for a directory, cached; None outside a repo."""
+    hit = _git_status_cache.get(cwd)
+    if hit and hit[0] > now and not fresh:
+        return hit[1]
+    rc, out = _git_in(cwd, "status", "--porcelain=v2", "--branch", "--show-stash")
+    st = parse_git_status(out) if rc == 0 else None
+    _git_status_cache[cwd] = (now + _GIT_STATUS_TTL, st)
+    return st
+
+
+def sessions_with_git():
+    # type: () -> List[Dict]
+    now = time.monotonic()
+    sessions = get_tmux_sessions()
+    for s in sessions:
+        s["git"] = git_status_for(s["cwd"], now)
+    return sessions
+
+
+def normalize_remote(url):
+    # type: (str) -> str
+    """`git@github.com:Org/repo.git` and `https://user@github.com/Org/repo` are the
+    same project: host/Org/repo, with no scheme, credentials or `.git`."""
+    s = (url or "").strip()
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    elif re.match(r"^[^/]+:", s):
+        s = s.replace(":", "/", 1)
+    s = s.split("@", 1)[1] if "@" in s.split("/", 1)[0] else s
+    s = re.sub(r"\.git/*$", "", s.rstrip("/"))
+    host, _, rest = s.partition("/")
+    return (host.split(":")[0].lower() + "/" + rest) if rest else ""
+
+
+def project_key(cwd, now):
+    # type: (str, float) -> str
+    """What makes a directory the SAME project on another machine: its git origin.
+    Usernames and paths differ between machines, so the path cannot be it."""
+    hit = _project_key_cache.get(cwd)
+    if hit and hit[0] > now:
+        return hit[1]
+    key = ""
+    rc, top = _git_in(cwd, "rev-parse", "--show-toplevel")
+    if rc == 0 and top:
+        rc, url = _git_in(cwd, "remote", "get-url", "origin")
+        base = normalize_remote(url) if rc == 0 else ""
+        rel = os.path.relpath(os.path.realpath(cwd), os.path.realpath(top))
+        if base:
+            key = base if rel == "." else base + "/" + rel
+    if not key:
+        try:
+            key = "local/" + str(Path(cwd).resolve().relative_to(DEV_ROOT.resolve()))
+        except ValueError:
+            key = "local" + cwd
+    _project_key_cache[cwd] = (now + _PROJECT_KEY_TTL, key)
+    return key
+
+
+def read_progress(cwd):
+    # type: (str) -> Dict
+    """The project's progress/NOW.md, and when it was last committed."""
+    rc, top = _git_in(cwd, "rev-parse", "--show-toplevel")
+    f = Path(top if rc == 0 and top else cwd) / "progress" / "NOW.md"
+    try:
+        text = f.read_text(errors="replace")[:100000]
+        updated = int(f.stat().st_mtime)
+    except OSError:
+        return {"ok": True, "text": "", "updated": 0}
+    rc, out = _git_in(str(f.parent), "log", "-1", "--format=%ct", "--", "NOW.md")
+    if rc == 0 and out.isdigit():
+        updated = int(out)
+    return {"ok": True, "text": text, "updated": updated}
+
+
+async def _in_thread(fn, *args):
+    return await asyncio.get_event_loop().run_in_executor(None, fn, *args)
+
+
+async def api_progress(request):
+    if not check_auth(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    d = safe_dir(request.query.get("cwd", ""))
+    if d is None:
+        return web.json_response({"ok": True, "text": "", "updated": 0})
+    return web.json_response(await _in_thread(read_progress, str(d)))
+
+
+# --- Closing a session -----------------------------------------------------------
+
+_SHELLS = ("zsh", "bash", "sh", "fish", "-zsh", "-bash")
+
+
+def _send_keys(name, *keys):
+    subprocess.run(["tmux", "send-keys", "-t", name, *keys],
+                   check=True, capture_output=True, text=True, timeout=5)
+
+
+async def close_session(name, force=False):
+    # type: (str, bool) -> Dict
+    """End a session the way a person does: `/exit` in Claude, then `exit` in the
+    shell. Never signals or kills anything, so Claude finishes its transcript. If
+    something does not exit, that is reported and the session is left alone."""
+    def find():
+        return next((s for s in get_tmux_sessions() if s["name"] == name), None)
+    s = await _in_thread(find)
+    if s is None:
+        return {"ok": False, "error": "no such session"}
+    try:
+        if s.get("claude_pid"):
+            if not force and s.get("claude_status") not in ("", "idle"):
+                return {"ok": False, "busy": True, "error": "Claude is still working"}
+            # C-u first: a half-typed prompt would otherwise be submitted with /exit.
+            _send_keys(name, "C-u")
+            _send_keys(name, "/exit", "Enter")
+            deadline = time.monotonic() + RESTART_EXIT_TIMEOUT
+            while time.monotonic() < deadline and _pid_alive(s["claude_pid"]):
+                await asyncio.sleep(0.3)
+            if _pid_alive(s["claude_pid"]):
+                return {"ok": False, "error": "Claude did not exit; the session is still open"}
+            await asyncio.sleep(0.3)
+            s = await _in_thread(find)
+            if s is None:
+                return {"ok": True}
+        if s["command"] not in _SHELLS:
+            return {"ok": False, "error": "%s is running in this session" % s["command"]}
+        _send_keys(name, "C-u")
+        _send_keys(name, "exit", "Enter")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return {"ok": False, "error": "tmux did not accept the command"}
+    for _ in range(10):
+        await asyncio.sleep(0.3)
+        if name not in await _in_thread(tmux_session_names):
+            return {"ok": True}
+    return {"ok": False, "error": "the shell did not exit; the session is still open"}
+
+
+async def api_close_session(request):
+    bad = _reject_cross_origin(request)
+    if bad is not None:
+        return bad
+    if not check_auth(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    body = await request.json()
+    name = safe_session(body.get("session", ""))
+    if not name:
+        return web.json_response({"ok": False, "error": "session required"}, status=400)
+    return web.json_response(await close_session(name, bool(body.get("force"))))
+
+
+async def api_sync_session(request):
+    """Type the user's own /sync skill into an idle Claude session."""
+    bad = _reject_cross_origin(request)
+    if bad is not None:
+        return bad
+    if not check_auth(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    body = await request.json()
+    name = safe_session(body.get("session", ""))
+    s = next((x for x in await _in_thread(get_tmux_sessions) if x["name"] == name), None)
+    if s is None or not s.get("claude_pid"):
+        return web.json_response({"ok": False, "error": "no Claude in this session"})
+    if s.get("claude_status") not in ("", "idle"):
+        return web.json_response({"ok": False, "error": "Claude is still working"})
+    try:
+        _send_keys(name, "C-u")
+        _send_keys(name, "/sync", "Enter")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return web.json_response({"ok": False, "error": "tmux did not accept the command"})
+    return web.json_response({"ok": True})
+
+
+# --- Auto-sync ---------------------------------------------------------------------
+#
+# Moves COMMITTED work between machines through each repo's own upstream. It only
+# ever fast-forwards and pushes. It never commits, merges, stashes, rebases or
+# forces, and it leaves a repo alone while a Claude session in it is not idle.
+# Off by default, and independent of the hub.
+
+AUTOSYNC = os.environ.get("WEBMUX_AUTOSYNC", "").lower() in ("1", "on", "true", "yes")
+AUTOSYNC_INTERVAL = 300
+
+
+def busy_directories():
+    # type: () -> List[str]
+    """Where any live Claude (in webmux or not) is not idle."""
+    return [os.path.realpath(m["cwd"]) for m in session_meta().values()
+            if m.get("cwd") and m.get("status") not in ("", "idle")
+            and m.get("pid") and _pid_alive(m["pid"])]
+
+
+def autosync_repo(top, busy=()):
+    # type: (str, object) -> str
+    """Fetch, then fast-forward or push. Returns what happened."""
+    real = os.path.realpath(top)
+    if any(b == real or b.startswith(real + os.sep) for b in busy):
+        return "busy"
+    rc, branch = _git_in(top, "symbolic-ref", "--short", "-q", "HEAD")
+    if rc != 0:
+        return "detached"
+    _, remote = _git_in(top, "config", "branch.%s.remote" % branch)
+    _, merge = _git_in(top, "config", "branch.%s.merge" % branch)
+    if not remote or remote == "." or not merge.startswith("refs/heads/"):
+        return "no upstream"
+    if _git_in(top, "fetch", "--quiet", "--", remote, timeout=60)[0] != 0:
+        return "fetch failed"
+    st = git_status_for(top, time.monotonic(), fresh=True)
+    if not st or not st["upstream"]:
+        return "no upstream"
+    if st["ahead"] and st["behind"]:
+        return "diverged"
+    if st["behind"]:
+        if st["dirty"]:
+            return "dirty"
+        rc = _git_in(top, "merge", "--ff-only", "--quiet", "@{upstream}", timeout=60)[0]
+        git_status_for(top, time.monotonic(), fresh=True)
+        return "updated" if rc == 0 else "update failed"
+    if st["ahead"]:
+        rc = _git_in(top, "push", "--quiet", "--", remote, "HEAD:" + merge, timeout=60)[0]
+        git_status_for(top, time.monotonic(), fresh=True)
+        return "pushed" if rc == 0 else "push failed"
+    return "current"
+
+
+def autosync_all():
+    # type: () -> Dict[str, str]
+    tops = set()
+    for s in get_tmux_sessions():
+        rc, top = _git_in(s["cwd"], "rev-parse", "--show-toplevel")
+        if rc == 0 and top:
+            tops.add(top)
+    # Re-read busy state per repo: a fetch can take a while, and work may start.
+    return {t: autosync_repo(t, busy_directories()) for t in sorted(tops)}
+
+
+async def _autosync_loop():
+    while True:
+        await asyncio.sleep(AUTOSYNC_INTERVAL)
+        try:
+            for top, res in (await _in_thread(autosync_all)).items():
+                if res in ("updated", "pushed", "fetch failed", "update failed", "push failed"):
+                    print("webmux — auto-sync %s: %s" % (top, res), flush=True)
+        except Exception as e:                                  # noqa: BLE001
+            print("webmux: auto-sync failed: %s: %s" % (type(e).__name__, e),
+                  file=sys.stderr, flush=True)
+
+
+# --- Hub connection (optional) --------------------------------------------------
+#
+# webmux_hub.py is one page that lists every machine. This is the machine's side of
+# it: once joined, webmux dials the hub and answers for the sessions here.
+#
+#   1. Off until this machine joins one. With no hub, or with the hub down, webmux
+#      works exactly as it does alone.
+#   2. Nothing connects IN. This side dials out, verifies the hub's certificate and
+#      presents its own token, which the hub can revoke.
+#   3. The hub can only ask for the operations in _AGENT_OPS, and names a project by
+#      its key. The directory is looked up here, never taken from the hub.
+
+HUB_FILE = CONFIG_DIR / "hub.json"   # which hub, and our token
+_JOIN_PREFIX = "webmux-join:"
+_AGENT_PUSH_SECS = 3
+_AGENT_MAX_MSG = 32 * 1024 * 1024
+
+
+def _read_json(path, default):
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def _write_private_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(data, fh, indent=2)
+    tmp.chmod(0o600)
+    tmp.replace(path)
+
+
+def encode_join(url, token, ca):
+    # type: (str, str, str) -> str
+    raw = json.dumps({"url": url, "token": token, "ca": ca}).encode()
+    return _JOIN_PREFIX + base64.urlsafe_b64encode(raw).decode()
+
+
+def decode_join(text):
+    # type: (str) -> Optional[Dict]
+    s = "".join((text or "").split())
+    if not s.startswith(_JOIN_PREFIX):
+        return None
+    try:
+        d = json.loads(base64.urlsafe_b64decode(s[len(_JOIN_PREFIX):]))
+        u = urlparse(d["url"])
+        ok = (u.scheme == "https" and u.hostname and not u.path.strip("/")
+              and isinstance(d["token"], str) and d["token"]
+              and isinstance(d["ca"], str))
+        ssl.create_default_context(cadata=d["ca"] or None)
+    except (ValueError, KeyError, TypeError, ssl.SSLError):
+        return None
+    return {"url": d["url"].rstrip("/"), "token": d["token"], "ca": d["ca"]} if ok else None
+
+
+_agent_status = {"state": "off", "device": ""}
+_key_dirs = {}    # type: Dict[str, List[str]]  # project key -> directories here
+_conv_dirs = {}   # type: Dict[str, str]        # conversation id -> its directory
+
+
+def _agent_state():
+    # type: () -> Dict
+    """Everything the hub shows for this machine. Runs in a worker thread."""
+    now = time.monotonic()
+    dirs = {}  # type: Dict[str, List[str]]
+
+    def add(path):
+        key = project_key(path, now)
+        known = dirs.setdefault(key, [])
+        if path not in known:
+            # A main checkout first: it is where a new session should open, not in
+            # one of the repo's worktrees (whose .git is a file).
+            known.insert(0 if os.path.isdir(os.path.join(path, ".git")) else len(known), path)
+        return key
+    projects = [{"key": add(p["path"]), "org": p["org"], "name": p["name"]}
+                for p in list_projects()]
+    sessions = []
+    for s in sessions_with_git():
+        row = {k: s.get(k) for k in ("name", "status", "command", "activity", "branch",
+                                     "conv_id", "busy", "claude_status", "claude_name",
+                                     "size", "git")}
+        row["project"] = add(s["cwd"])
+        sessions.append(row)
+    _key_dirs.clear()
+    _key_dirs.update(dirs)
+    return {"t": "state", "version": __version__, "sessions": sessions, "projects": projects}
+
+
+async def _local_post(local, path, body):
+    async with local.post("http://127.0.0.1:%d%s" % (PORT, path), json=body) as r:
+        return await r.json()
+
+
+async def _op_conversations(local, out, url, m):
+    def collect():
+        rows = []
+        for d in _key_dirs.get(m["project"], []):
+            for c in list_conversations(d):
+                _conv_dirs[c["id"]] = d
+                rows.append(c)
+        rows.sort(key=lambda c: c.get("mtime") or 0, reverse=True)
+        return rows[:50]
+    return {"ok": True, "items": await _in_thread(collect)}
+
+
+async def _op_progress(local, out, url, m):
+    dirs = _key_dirs.get(m["project"], [])
+    return await _in_thread(read_progress, dirs[0]) if dirs else {"ok": False}
+
+
+async def _op_create(local, out, url, m):
+    rid = m.get("resume_id") or None
+    dirs = _key_dirs.get(m["project"], [])
+    directory = _conv_dirs.get(rid) if rid else (dirs[0] if dirs else None)
+    if not directory:
+        return {"ok": False, "error": "this project is not on that device"}
+    base = clean_name(os.path.basename(directory.rstrip("/")))
+    if rid:
+        base += "-" + clean_name(rid[:6])
+    taken, name, n = set(await _in_thread(tmux_session_names)), base, 2
+    while name in taken:
+        name, n = "%s-%d" % (base, n), n + 1
+    return await _local_post(local, "/api/sessions/create", {
+        "name": name, "directory": directory, "resume_id": rid,
+        "fresh": bool(m.get("fresh")), "branch": m.get("branch") or None})
+
+
+async def _op_create_project(local, out, url, m):
+    d = await _local_post(local, "/api/projects/create", {"name": m.get("name") or ""})
+    if d.get("ok"):
+        key = await _in_thread(project_key, d["path"], time.monotonic())
+        _key_dirs.setdefault(key, []).append(d["path"])
+        d["path"] = key
+    return d
+
+
+async def _op_close(local, out, url, m):
+    return await _local_post(local, "/api/sessions/close",
+                             {"session": m.get("session"), "force": bool(m.get("force"))})
+
+
+async def _op_sync(local, out, url, m):
+    return await _local_post(local, "/api/sessions/sync", {"session": m.get("session")})
+
+
+async def _op_upload(local, out, url, m):
+    """Fetch the file body from the hub and stream it to our own upload handler."""
+    async with out.get(url + "/agent/upload", params={"id": m["rid"]}) as r:
+        if r.status != 200:
+            return {"ok": False, "error": "upload expired"}
+        async with local.post("http://127.0.0.1:%d/api/upload" % PORT,
+                              data=r.content.iter_chunked(65536),
+                              headers={"Content-Type": r.headers["Content-Type"]}) as r2:
+            return await r2.json()
+
+
+async def _op_terminal(local, out, url, m):
+    """Open one more connection to the hub and join it to our own terminal."""
+    q = {"session": m["session"], "cols": str(m["cols"]), "rows": str(m["rows"])}
+    async with out.ws_connect(url + "/agent/terminal", params={"id": m["rid"]},
+                              heartbeat=20, max_msg_size=0) as up:
+        async with local.ws_connect("http://127.0.0.1:%d/ws/terminal" % PORT, params=q,
+                                    max_msg_size=0) as term:
+            await _pump(up, term)
+    return {"ok": True}
+
+
+# The complete list of what a hub may ask a machine to do.
+_AGENT_OPS = {"conversations": _op_conversations, "progress": _op_progress,
+              "create": _op_create, "create_project": _op_create_project,
+              "close": _op_close, "sync": _op_sync, "upload": _op_upload,
+              "terminal": _op_terminal}
+
+
+async def _pump(a, b):
+    """Join two WebSockets until either closes. Each direction awaits its send, so a
+    slow reader slows the writer instead of filling memory."""
+    async def copy(src, dst):
+        async for msg in src:
+            if msg.type == web.WSMsgType.BINARY:
+                await dst.send_bytes(msg.data)
+            elif msg.type == web.WSMsgType.TEXT:
+                await dst.send_str(msg.data)
+            else:
+                break
+    tasks = [asyncio.ensure_future(copy(a, b)), asyncio.ensure_future(copy(b, a))]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(a.close(), b.close(), return_exceptions=True)
+
+
+async def _agent_answer(ws, local, out, url, m):
+    op = _AGENT_OPS.get(m.get("op"))
+    try:
+        res = await op(local, out, url, m) if op else {"ok": False, "error": "unknown operation"}
+    except (aiohttp.ClientError, OSError, asyncio.TimeoutError, KeyError, ValueError) as e:
+        res = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+    if not ws.closed:
+        await ws.send_json({"t": "reply", "id": m.get("id"), "data": res})
+
+
+async def _agent_push(ws):
+    last = None
+    while not ws.closed:
+        try:
+            state = json.dumps(await _in_thread(_agent_state))
+            if state != last:
+                await ws.send_str(state)
+                last = state
+        except ConnectionError:
+            return
+        except Exception as e:                                  # noqa: BLE001
+            print("webmux: hub state failed: %s: %s" % (type(e).__name__, e),
+                  file=sys.stderr, flush=True)
+        await asyncio.sleep(_AGENT_PUSH_SECS)
+
+
+async def _agent_connect(cfg):
+    # The hub's own CA, or the system's when it has a public certificate.
+    ctx = ssl.create_default_context(cadata=cfg["ca"] or None)
+    tasks = set()
+    timeout = aiohttp.ClientTimeout(total=None, sock_connect=10)
+    async with aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(ssl=ctx), timeout=timeout,
+            headers={"Authorization": "Bearer " + cfg["token"]}) as out, \
+            aiohttp.ClientSession(timeout=timeout) as local:
+        async with out.ws_connect(cfg["url"] + "/agent/ws", heartbeat=20,
+                                  max_msg_size=_AGENT_MAX_MSG) as ws:
+            _agent_status["state"] = "connected"
+            tasks.add(asyncio.ensure_future(_agent_push(ws)))
+            try:
+                async for msg in ws:
+                    if msg.type != web.WSMsgType.TEXT:
+                        break
+                    m = json.loads(msg.data)
+                    if m.get("t") == "hello":
+                        _agent_status["device"] = str(m.get("device", ""))
+                        continue
+                    t = asyncio.ensure_future(_agent_answer(ws, local, out, cfg["url"], m))
+                    tasks.add(t)
+                    t.add_done_callback(tasks.discard)
+            finally:
+                for t in list(tasks):
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _agent_loop():
+    """Stay connected to the hub, if this machine has joined one."""
+    delay = 1
+    while True:
+        cfg = _read_json(HUB_FILE, {})
+        if not cfg.get("url"):
+            _agent_status["state"] = "off"
+            return
+        began = time.monotonic()
+        try:
+            await _agent_connect(cfg)
+            why = "disconnected"
+        except aiohttp.WSServerHandshakeError as e:
+            why = "refused: this device was removed from the hub" if e.status == 401 \
+                else "refused (%d)" % e.status
+        except (aiohttp.ClientError, OSError, asyncio.TimeoutError, ValueError) as e:
+            why = "not reachable: %s" % (str(e) or type(e).__name__)
+        _agent_status["state"] = why
+        delay = 1 if time.monotonic() - began > 60 else min(delay * 2, 30)
+        await asyncio.sleep(delay)
+
+
+def _restart_agent(app):
+    old = app["tasks"].pop("agent", None)
+    if old:
+        old.cancel()
+    app["tasks"]["agent"] = asyncio.ensure_future(_agent_loop())
+
+
+async def handle_hub_join(request):
+    """Settings → Hub. An empty box leaves the hub. Local only, like all settings."""
+    bad = _reject_cross_origin(request)
+    if bad is not None:
+        return bad
+    if not check_auth(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    text = str((await request.post()).get("join", ""))
+    if text.strip():
+        cfg = decode_join(text)
+        if cfg is None:
+            return web.Response(content_type="text/html", text=_settings_html(
+                '<div class="settings-msg" style="background:rgba(224,85,85,0.12);'
+                'color:#e05555">That is not a webmux join code.</div>'))
+        _write_private_json(HUB_FILE, cfg)
+    elif HUB_FILE.exists():
+        HUB_FILE.unlink()
+    _restart_agent(request.app)
+    return web.Response(status=303, headers={"Location": "/settings"})
+
+
 # --- App Setup ---
 
 def _build_app():
@@ -5615,6 +6549,10 @@ def _build_app():
     app.router.add_get("/api/messages", api_messages)
     app.router.add_post("/api/sessions/create", api_create_session)
     app.router.add_post("/api/projects/create", api_create_project)
+    app.router.add_post("/api/sessions/close", api_close_session)
+    app.router.add_post("/api/sessions/sync", api_sync_session)
+    app.router.add_get("/api/progress", api_progress)
+    app.router.add_post("/hub/join", handle_hub_join)
     app.router.add_post("/api/upload", api_upload)
     app.router.add_post("/api/sessions/restart-all", api_restart_all)
     app.router.add_get("/api/update/check", api_update_check)
@@ -5636,6 +6574,7 @@ def _build_app():
     app.router.add_post("/settings", handle_settings)
     app.router.add_get("/mobile-debug", handle_mobile_debug)
     app.router.add_get("/{path:.*}", serve_html)
+    app["tasks"] = {}
     app.on_startup.append(_on_startup)
     return app
 
@@ -5676,7 +6615,10 @@ async def _on_startup(app):
                       % (len(res["restored"]), ", ".join(res["restored"])))
         except Exception as e:  # never block startup on a restore problem
             print("webmux — session restore failed: %s" % e)
-    app["snapshot_task"] = asyncio.ensure_future(_snapshot_loop())
+    app["tasks"]["snapshot"] = asyncio.ensure_future(_snapshot_loop())
+    if AUTOSYNC:
+        app["tasks"]["autosync"] = asyncio.ensure_future(_autosync_loop())
+    _restart_agent(app)
 
 
 def main():

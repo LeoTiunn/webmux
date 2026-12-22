@@ -1,0 +1,27 @@
+# webmux hub: one page for every Mac that runs webmux.
+# Deploy / update:  nas/deploy.sh (from a Mac)
+# Stop:  sudo /usr/local/bin/docker compose -f /volume1/docker/webmux-hub/compose.yaml down
+# Stopping it affects no Mac: each one keeps working at http://localhost:3033.
+services:
+  webmux-hub:
+    build: .
+    image: webmux-hub:local
+    container_name: webmux-hub
+    network_mode: host             # the sign-in rules need the real client address
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    environment:
+      - HOME=/data
+      - TZ=America/Los_Angeles
+      - WEBMUX_REMOTE=1
+    # Address, networks, password hash, TOTP secret (chmod 600, written by deploy.sh)
+    env_file: .env
+    volumes:
+      - ./data:/data               # device list, sign-ins, certificates
+    logging:
+      driver: json-file
+      options: {max-size: "5m", max-file: "2"}
