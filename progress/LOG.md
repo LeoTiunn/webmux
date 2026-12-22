@@ -2,6 +2,12 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-22 · KGTEH2HXKQ · Restarted sessions follow the latest Opus
+- Why: ↻ restart-all uses `claude --resume`, and a resumed session keeps the model it was saved on, so a new default never reached existing sessions.
+- Fix is per machine, not in the repo: `"ANTHROPIC_DEFAULT_MODEL": "opus"` under `env` in `~/.claude/settings.json` (backup `settings.json.bak-model`). Other devices need the same line.
+- It only works while no `model` is saved in settings: saving a default with `/model` overrides it. For one session only, press `s` in the `/model` picker.
+- Verified with `claude -p`: a new session ran on claude-opus-5-6, and a session saved on Sonnet used claude-opus-5-6 after `--resume`.
+
 ## 2026-12-21 · KGTEH2HXKQ · Installed 2.3.3
 - Leo ran `brew upgrade webmux && launchctl kickstart -k gui/$UID/local.webmux`. Verified: `brew list` 2.3.3, `local.webmux` running CLT Python on the brew libexec, :3033 → 200.
 
