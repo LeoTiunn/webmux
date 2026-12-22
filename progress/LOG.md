@@ -2,6 +2,10 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-22 · MacBook Air M4 13 (5) · Upgraded to 2.4.0, joined the hub
+- `brew upgrade` took webmux 2.3.3 → 2.4.0 and tmux 3.8 → 3.8a; existing tmux sessions survived. This Mac runs webmux with `brew services` (`sh.brew.webmux`), not `local.webmux`.
+- Leo joined it through the hub's public address, so it should also work away from home (not tested). Verified: `localhost:3033/settings` → Hub says "connected". The hub's own session list was not checked.
+
 ## 2026-12-22 · KGTEH2HXKQ · Hub login changed, ClaudeRemote v10 published
 - Leo chose a new hub username and password. Both are in `~/.secrets` (`WEBMUX_HUB_USER`, `WEBMUX_HUB_PASSWORD`), and `nas/deploy.sh` now reads the username from there (aa6cc60). Changing it signs out every browser and phone; joined Macs stay joined.
 - The change was made in the NAS `.env` directly, because running `nas/deploy.sh` without the certificate files would have turned the public address off.
