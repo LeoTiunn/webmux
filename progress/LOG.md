@@ -8,6 +8,13 @@ Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with 
 - Upgraded by brew 1.19.0 → 2.3.2 → 2.3.3; runs with `brew services` (`sh.brew.webmux`). Checked today: still 2.3.3, :3033 → 200. Not on 2.4.x, not joined to the hub.
 - `WEBMUX_CLAUDE_FLAGS` is not set in `~/.config/webmux/env` here, so resumed and restarted sessions do not get the bypass flag (see 2026-12-21, KGTEH2HXKQ).
 
+## 2026-12-22 · KGTEH2HXKQ · Hub and this Mac on 2.4.1
+- Redeployed the hub with the public address, and upgraded and restarted webmux here. Verified through the public address: Mac mini and Macbook Air 13 online on 2.4.1, and a client on the mini that never used `?here=` got `local_sure: true`.
+- The merged script also completed a run with `--update`; the public address stayed on.
+- The first deploy left the hub down for about 2 minutes: `up --force-recreate` hit a container name conflict because the Air was deploying at the same moment (see the next entry), and ended with no container, while the script still reported 200 from the old one. `nas/deploy.sh` now builds, then downs and ups, and fails if the running version is not the one deployed. Ran it again to confirm.
+- The NAS `.env` was mode 777 (the share's ACLs ignore umask); the script now sets 600.
+- For a redeploy without a new certificate, the current files can be read back from the NAS: `/volume1/docker/webmux-hub/data/cert/` (sudo).
+
 ## 2026-12-22 · MacBook Air M4 13 (5) · Hub is on 2.4.1
 - The hub runs the v2.4.1 code (md5 of the container's files matches the repo), still on its public address.
 - Two deploys ran at once: `nas/deploy.sh --update` from this Air and a full one, apparently from KGTEH2HXKQ, which rewrote `.env`. The Air's failed at the restart step and the hub was down for about a minute; the other one brought it up. Deploy from one machine at a time.

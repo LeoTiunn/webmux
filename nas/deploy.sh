@@ -64,7 +64,7 @@ if [ -z "$UPDATE" ]; then
     echo "WEBMUX_CERT=/data/cert/fullchain.pem"
     echo "WEBMUX_KEY=/data/cert/privkey.pem"
   fi
-} | "${SSH[@]}" "umask 077 && cat > $DIR/.env"
+} | "${SSH[@]}" "umask 077 && cat > $DIR/.env && chmod 600 $DIR/.env"   # the NAS's ACLs ignore umask
 if [ -n "$PUBLIC" ]; then
   COPYFILE_DISABLE=1 cat "$CERT" | "${SSH[@]}" "umask 077 && cat > $DIR/fullchain.pem"
   cat "$KEY" | "${SSH[@]}" "umask 077 && cat > $DIR/privkey.pem"
@@ -73,7 +73,13 @@ fi
 fi
 
 echo "== build + start"
-nas_sudo "/usr/local/bin/docker compose -f $DIR/compose.yaml up -d --build --force-recreate 2>&1 | tail -3"
+DC="/usr/local/bin/docker compose -f $DIR/compose.yaml"
+# Deploy from one machine at a time: two at once conflict and can leave no container, which
+# is what the version check below catches.
+nas_sudo "sh -c '$DC build -q && $DC down && $DC up -d' 2>&1"
 sleep 5
 nas_sudo "/usr/local/bin/docker logs --tail 5 webmux-hub 2>&1"
-curl -sk -m 5 -o /dev/null -w "https://$NAS_HOST:$PORT/login -> %{http_code}\n" "https://$NAS_HOST:$PORT/login"
+want=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' webmux.py)
+nas_sudo "/usr/local/bin/docker exec webmux-hub grep -q '\"$want\"' webmux.py" \
+  || { echo "FAILED: the hub is not running $want" >&2; exit 1; }
+curl -skf -m 5 -o /dev/null -w "hub $want: https://$NAS_HOST:$PORT/login -> %{http_code}\n" "https://$NAS_HOST:$PORT/login"
