@@ -2,6 +2,12 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-22 · MacBook Air M4 13 (5) · Hub is on 2.4.1
+- The hub runs the v2.4.1 code (md5 of the container's files matches the repo), still on its public address.
+- Two deploys ran at once: `nas/deploy.sh --update` from this Air and a full one, apparently from KGTEH2HXKQ, which rewrote `.env`. The Air's failed at the restart step and the hub was down for about a minute; the other one brought it up. Deploy from one machine at a time.
+- New `nas/deploy.sh --update` (ef54d86): code only, needs only `NAS_*` in `~/.secrets`. Do not run a plain deploy on a Mac without `WEBMUX_HUB_*`: it generates a new login. `--update` has not yet completed a run by itself.
+- The router keeps source ports: all 5 of this Air's connections showed the same port on the NAS. So auto "Local" should work; not yet seen in Leo's browser.
+
 ## 2026-12-22 · MacBook Air M4 13 (5) · v2.4.1: the hub finds the browser's Mac by itself
 - Why: at home the Air and the mini share one public address, so the hub marked neither as Local. Leo found opening the `?here=` link once "not smart".
 - Released v2.4.1 (8eee47d, tap 45ffda2). The hub asks the machines at the browser's address whether the connection's source port is theirs (`_op_browser_here`, lsof). Rejected: the page probing `localhost:3033` (Chrome asks permission, Safari may block it).
