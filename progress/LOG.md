@@ -2,6 +2,12 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-22 · KGTEH2HXKQ · Hub login changed, ClaudeRemote v10 published
+- Leo chose a new hub username and password. Both are in `~/.secrets` (`WEBMUX_HUB_USER`, `WEBMUX_HUB_PASSWORD`), and `nas/deploy.sh` now reads the username from there (aa6cc60). Changing it signs out every browser and phone; joined Macs stay joined.
+- The change was made in the NAS `.env` directly, because running `nas/deploy.sh` without the certificate files would have turned the public address off.
+- ClaudeRemote v10.0.0 is on GitHub releases. The first CI run failed because Google removed the Android `tools` package; fixed in that repo's workflow.
+- Leo signed in to the hub from a browser and saw the Mac mini.
+
 ## 2026-12-22 · KGTEH2HXKQ · Hub on its public address
 - At Leo's request, added router forward `webmux-hub` TCP 9487 → NAS 9487 (the 8123 and 443/80 forwards are unchanged) and exported the router's Let's Encrypt certificate (`/cert_key.tar`, ends 2027-02-26). After it renews: export again, then `nas/deploy.sh <host> cert.pem key.pem`.
 - Hub redeployed in public mode. Code secret in `~/.secrets` (`WEBMUX_HUB_TOTP`). Checked from home through the public address: certificate valid, no code refused, code accepted, terminal works. Not checked from outside the house.

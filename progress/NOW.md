@@ -3,14 +3,16 @@
 _Last updated: 2026-12-22 · KGTEH2HXKQ_
 
 ## In progress
-- Hub is live on the NAS and on its public address with 6-digit codes (v2.4.0); Mac mini joined. Left: join both Airs, and Leo tries ClaudeRemote v10 on the Pixel over mobile data. → [LOG.md](LOG.md)
+- Join both Airs to the hub. Needs Leo at each Air: `brew update && brew upgrade webmux`, restart webmux, add the device on the hub's `/devices`, paste its code into that Air's `localhost:3033/settings` → Hub.
+- ClaudeRemote v10.0.0 is released but untested on a real phone. Next: Leo updates the Pixel 10 (Settings → App Update), signs in, and opens a session.
 
 ## Watching
+- The hub's certificate ends 2027-02-26. After the router renews it: export it again, then `nas/deploy.sh <host> cert.pem key.pem`. Without those arguments the script turns the public address off.
 
 ## Done recently
+- 2026-12-22: webmux 2.4.0 released; hub live on the NAS at its public address with 6-digit codes; Mac mini joined. → [LOG.md](LOG.md)
 - 2026-12-22: restarted sessions follow the latest Opus via `ANTHROPIC_DEFAULT_MODEL` (per machine). → [LOG.md](LOG.md)
 - 2026-12-21: brew install upgraded to 2.3.3 and `local.webmux` restarted. → [LOG.md](LOG.md)
 - 2026-12-21: sessions back to bypass mode via `WEBMUX_CLAUDE_FLAGS`; repo synced to v2.3.3. → [LOG.md](LOG.md)
-- 2026-12-08: v2.3.3 released: OSC 8 links open via `tmux -T hyperlinks`; sidebar A-/A+ before ▾ ▸. → [LOG.md](LOG.md)
 
 ## Open questions for Leo
