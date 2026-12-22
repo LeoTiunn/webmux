@@ -2,6 +2,12 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-22 · KGTEH2HXKQ · Hub and this Mac on 2.4.1
+- Redeployed the hub with the public address, and upgraded and restarted webmux here. Verified through the public address: Mac mini and Macbook Air 13 online on 2.4.1, and a client on the mini that never used `?here=` got `local_sure: true`.
+- The first deploy left the hub down for about 2 minutes: `up --force-recreate` hit a container name conflict and ended with no container, while the script still reported 200 from the old one. `nas/deploy.sh` now builds, then downs and ups, and fails if the running version is not the one deployed. Ran it again to confirm.
+- The NAS `.env` was mode 777 (the share's ACLs ignore umask); the script now sets 600.
+- For a redeploy without a new certificate, the current files can be read back from the NAS: `/volume1/docker/webmux-hub/data/cert/` (sudo).
+
 ## 2026-12-22 · MacBook Air M4 13 (5) · v2.4.1: the hub finds the browser's Mac by itself
 - Why: at home the Air and the mini share one public address, so the hub marked neither as Local. Leo found opening the `?here=` link once "not smart".
 - Released v2.4.1 (8eee47d, tap 45ffda2). The hub asks the machines at the browser's address whether the connection's source port is theirs (`_op_browser_here`, lsof). Rejected: the page probing `localhost:3033` (Chrome asks permission, Safari may block it).
