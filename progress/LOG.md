@@ -2,6 +2,11 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-22 · KGTEH2HXKQ · Hub on its public address
+- At Leo's request, added router forward `webmux-hub` TCP 9487 → NAS 9487 (the 8123 and 443/80 forwards are unchanged) and exported the router's Let's Encrypt certificate (`/cert_key.tar`, ends 2027-02-26). After it renews: export again, then `nas/deploy.sh <host> cert.pem key.pem`.
+- Hub redeployed in public mode. Code secret in `~/.secrets` (`WEBMUX_HUB_TOTP`). Checked from home through the public address: certificate valid, no code refused, code accepted, terminal works. Not checked from outside the house.
+- Mac mini joined again with the public address. ClaudeRemote v10.0.0 pushed to its `main`.
+
 ## 2026-12-22 · KGTEH2HXKQ · v2.4.0 released, hub live at home
 - Released v2.4.0 (b14498b, tag v2.4.0, tap fe04680). Hub container `webmux-hub` runs on the NAS at `https://192.168.50.248:9487`, home network only. Login `leo`; password in `~/.secrets` (`WEBMUX_HUB_PASSWORD`).
 - Mac mini upgraded and joined: 9 sessions listed, terminal through the hub works.
