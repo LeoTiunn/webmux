@@ -2,6 +2,11 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-23 · KGTEH2HXKQ · Messages between Macs checked on 2.7.0
+- Both Airs upgraded to 2.7.0 on request. A test from the mini reached each of them as a message from another session, not as typed text, and their answers reached the mini's inbox the same way. This closes what the v2.7.0 entry left unverified.
+- Remote Control stays off on all three; Leo answered "no need" on both Airs.
+- Not tried: a message directly between the two Airs, and the notice for a Mac that goes offline mid-task (unit tests only).
+
 ## 2026-12-23 · KGTEH2HXKQ · v2.7.0: messages use Claude's inbox, no typing
 - Leo: typing disturbs the window being worked in; do it the way Claude Code does it between sessions on one Mac. That is an inbox socket per session (`messagingSocketPath` in `~/.claude/sessions/<pid>.json`); a script may post `{"type":"user","message":{"role":"user","content":"..."}}` to it. The format is in Claude Code's own help text, the socket in its cross-session-messaging docs.
 - So the hub carries the message between Macs, and webmux there posts it to the socket (9ce4f50, tag v2.7.0, tap 4c4a638, hub deployed). The queue, typing check and hourly limit were removed; Claude Code does its own throttling.
