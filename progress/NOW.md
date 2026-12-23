@@ -9,6 +9,7 @@ _Last updated: 2026-12-22 · KGTEH2HXKQ_
 - The hub's certificate ends 2027-02-26. After the router renews it: export it again (web UI, WAN → DDNS), then `nas/deploy.sh <host> cert.pem key.pem`. Without those arguments the script turns the public address off.
 
 ## Done recently
+- 2026-12-22: copying from a remote session through the hub works. → [LOG.md](LOG.md)
 - 2026-12-22: choosing a device on the hub reopens its last session. → [LOG.md](LOG.md)
 - 2026-12-22: hub and KGTEH2HXKQ on 2.4.1; auto Local works on the real hub. → [LOG.md](LOG.md)
 - 2026-12-22: MacBook Air M2 15 on 2.4.1 and joined; all three Macs are on the hub. → [LOG.md](LOG.md)

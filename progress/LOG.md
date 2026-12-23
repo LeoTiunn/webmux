@@ -2,6 +2,12 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-22 · KGTEH2HXKQ · Remote copy works; local copy untouched
+- Copying from a session through the hub never reached the clipboard. tmux sends OSC 52 with an empty target (`52;;<base64>`), and xterm's clipboard addon 0.1.0 accepts only `c` and drops the rest silently. Replaced it with our own handler; programs can no longer read the browser's clipboard.
+- Safari may refuse a write that comes back after the click; the text is then written on the next click or key.
+- `localhost` keeps its old path (Leo asked for that). Deployed to the hub only, not tagged.
+- Verified in headless Chrome on the real hub: copy with Chinese text, a refused write, and paste. Not verified: Safari, a phone.
+
 ## 2026-12-22 · KGTEH2HXKQ · Hub: choosing a device reopens its last session
 - Leo: switching devices did not remember the last session. The rack only filtered the list. Now each browser remembers the last session per device and attaches to it. On a phone the list stays open.
 - Deployed to the hub with `--update`. Not tagged: only the hub uses it, so the hub's code is ahead of the 2.4.1 tag.
