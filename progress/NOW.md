@@ -16,4 +16,4 @@ _Last updated: 2026-12-23 · KGTEH2HXKQ_
 - 2026-12-23: webmux 2.5.0 released; a Claude session can message one on another Mac through the hub. → [LOG.md](LOG.md)
 
 ## Open questions for Leo
-- On each Mac: `/config` → Messages from your other sessions → `accept`? Without it, a session that bypasses permissions asks before it reads each message. Leo sets it himself; a Claude may not do it because another one asked.
+- On both Airs: `/config` → Messages from your other sessions → `accept`? Set on the mini on 2026-12-23. Without it, a session that bypasses permissions asks before it reads each message. Leo sets it himself; a Claude may not do it because another one asked.
