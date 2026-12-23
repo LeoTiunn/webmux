@@ -2,6 +2,12 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-23 · KGTEH2HXKQ · v2.6.1: messages reach a working Claude
+- First real use between Macs: the mini asked both Airs to upgrade 2.5.0 → 2.6.0. The 15 did it and sent the result back. The 13 took the request but had not answered by the time of this entry.
+- Leo's requirement: work like sessions on the same Mac. So a message is typed in while Claude works too; waiting for idle was too careful. It waits only at a question or while someone types there (e361b6b, tag v2.6.1, tap 2783623, hub deployed).
+- Bug found: at "Trust this folder?" Claude reports no state yet, and the Enter chose "No, exit". No state now means wait.
+- Verified with a real Claude on the mini: queued at the trust question, delivered after it, and a second message picked up in the middle of its work. 182 + 57 tests.
+
 ## 2026-12-23 · KGTEH2HXKQ · v2.6.0: sessions on different Macs work together
 - Leo wants sessions on different Macs to collaborate like those on one Mac. Added `webmux sessions`, a reply command in every message, a queue, `--notify`, and a limit of 10 messages an hour per direction (6ac6d7e, tag v2.6.0, tap 3cf3550, hub deployed with `--update`).
 - Leo's rule for a sleeping Mac: don't retry, tell the caller. A target that is offline is reported at once; one that goes offline while working is reported by the hub after 1 minute. The only retry is a notice whose receiver, the caller's own Mac, is asleep (each minute, 1 hour).
