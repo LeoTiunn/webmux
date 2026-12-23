@@ -2,6 +2,16 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-22 · KGTEH2HXKQ · v2.4.2: sessions follow /clear
+- Symptom: a session renamed "webmux server" showed as `webmux-73fe91`. `/clear` keeps the claude process but changes `sessionId` in `~/.claude/sessions/<pid>.json`; webmux cached the id per pid and never read it again.
+- Worse than the name: restart-all and the reboot snapshot used the same id, so they would have reopened the conversation from before the `/clear`.
+- Fix: read the record every time; the cache is only for a record that can't be read (73e9d5c, tag v2.4.2, tap 8480362). 3 new tests; 182 + 34 pass.
+- Mac mini upgraded: 10 sessions kept, name correct, hub connected. Not tried: a live `/clear` on 2.4.2 (covered by the unit test only).
+
+## 2026-12-22 · KGTEH2HXKQ · ClaudeRemote v10.0.0 works on the Pixel 10
+- The Pixel had no ClaudeRemote, so App Update wasn't an option: the first install is the APK from the GitHub release (`app-debug.apk`). Later versions come through Settings → App Update.
+- Leo reported typing, scrolling, reconnecting from Wi-Fi to mobile data, and upload as working. On the Mac, a phone-sized tmux client (51x32) appeared at the same time; the hub log doesn't record sign-ins or device models.
+
 ## 2026-12-22 · KGTEH2HXKQ · CLAUDE.md written on this Mac
 - It holds the architecture, rules, test and deploy steps, and new sessions on this Mac load it by themselves. `.gitignore` keeps it out of the public repo, so the other Macs don't have it. `progress/` keeps the state and history.
 - Checked while writing: the hub's files match the repo byte for byte; 179 + 34 tests and ruff pass.
