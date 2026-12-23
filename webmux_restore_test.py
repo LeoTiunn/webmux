@@ -894,7 +894,7 @@ class TestNoMobileOnlyUI(unittest.TestCase):
         looking "很亂" with spacing alternately too wide and too narrow.
         """
         i = self.src.index("function connectSession")
-        seg = self.src[i:i + 900]
+        seg = self.src[i:self.src.index("\n}", i)]
         self.assertIn("window.fontReady", seg,
                       "connectSession must gate on the font before building the terminal")
         # The gate has to precede terminal construction, not follow it.

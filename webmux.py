@@ -4292,7 +4292,8 @@ function setConnStatus(text, ok) {
   el.className = ok ? 'connected' : 'disconnected';
 }
 
-function connectSession(name, isRetry) {
+// keepDrawer: chosen by picking a machine, not a session, so on a phone the list stays up.
+function connectSession(name, isRetry, keepDrawer) {
   // Wait for the terminal font before EVER constructing the terminal. xterm
   // freezes cell width at construction, so opening first and re-fitting later
   // means the first paint uses fallback metrics and every font shard that lands
@@ -4303,12 +4304,13 @@ function connectSession(name, isRetry) {
   if (!term && window.fontReady) {
     var pending = window.fontReady;
     window.fontReady = null;                    // only ever wait once
-    pending.then(function() { connectSession(name, isRetry); });
+    pending.then(function() { connectSession(name, isRetry, keepDrawer); });
     return;
   }
   // Already attached to this session with a live socket — nothing to do.
   if (name === activeSession && ws && ws.readyState === WebSocket.OPEN) {
     if (term) term.focus();
+    closeSidebarIfOverlay();
     return;
   }
   if (!isRetry) cancelReconnect();   // a manual switch abandons any retry
@@ -4323,6 +4325,7 @@ function connectSession(name, isRetry) {
 
   activeSession = name;
   localStorage.setItem('webmux-last-session', name);
+  if (HUB) rememberForDevice(name);
   historyLimit = 500;
   historyTotal = 0;
   location.hash = encodeURIComponent(name);
@@ -4333,11 +4336,11 @@ function connectSession(name, isRetry) {
   document.getElementById('terminal-container').style.display = 'block';
   document.getElementById('conn-session').textContent = name;
   setConnStatus(isRetry ? 'reconnecting...' : 'connecting...', false);
-  if (!isRetry) closeSidebarIfOverlay();
+  if (!isRetry && !keepDrawer) closeSidebarIfOverlay();
 
   initTerminal();
   term.clear();
-  term.focus();
+  if (!(keepDrawer && isSidebarOverlay())) term.focus();   // focus raises a phone's keyboard
   // Fit FIRST so we know the real cols/rows, then pass them in the connect URL.
   // The backend sizes the PTY before forking tmux attach, so tmux paints at the
   // correct size on the first frame — no resize race, no blank/stale pane.
@@ -4672,6 +4675,24 @@ var deviceFilter = localStorage.getItem('webmux-device-filter') || '';
 function visibleSessions() {
   return deviceFilter ? sessions.filter(function(s) { return s.device === deviceFilter; }) : sessions;
 }
+// The session last opened on each machine, so choosing a machine goes back to it.
+function lastByDevice() {
+  try { return JSON.parse(localStorage.getItem('webmux-last-by-device') || '{}') || {}; }
+  catch (e) { return {}; }
+}
+function rememberForDevice(name) {
+  var last = lastByDevice();
+  last[name.slice(0, name.indexOf('/'))] = name;
+  localStorage.setItem('webmux-last-by-device', JSON.stringify(last));
+}
+function openLastOn(device) {
+  var name = device && lastByDevice()[device];
+  if (!name || name === activeSession) return;
+  // Closed meanwhile, or the machine is off: leave the terminal as it is.
+  if (!sessions.some(function(s) { return s.name === name && s.online !== false; })) return;
+  connectSession(name, false, true);
+}
+
 function renderDevices() {
   if (!HUB) return;
   if (deviceFilter && !devices.some(function(d) { return d.id === deviceFilter; })) deviceFilter = '';
@@ -4713,6 +4734,7 @@ function renderDevices() {
         localStorage.setItem('webmux-device-filter', d.id);
         renderDevices();
         renderSessions();
+        openLastOn(d.id);
       };
       rack.appendChild(b);
     });

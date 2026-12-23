@@ -6,6 +6,7 @@ import inspect
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -203,6 +204,24 @@ class TestRouting(HubCase):
         for _ in range(3):
             run(hub.hub_devices(self.req("GET", "/")))
         self.assertEqual(d.ask.await_count, 1)
+
+
+class TestLastSessionPerDevice(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_choosing_a_device_goes_back_to_its_last_session(self):
+        src = Path(wm.__file__).read_text()
+        fns = src[src.index("function lastByDevice()"):src.index("function renderDevices()")]
+        js = """var store={},activeSession='',opened=[];
+var localStorage={getItem:k=>store[k]||null,setItem:(k,v)=>{store[k]=v}};
+var sessions=[{name:'air/a',online:true},{name:'mini/b',online:true},{name:'off/c',online:false}];
+function connectSession(n,r,keep){activeSession=n;rememberForDevice(n);opened.push(n+(keep?'+':''));}
+""" + fns + """
+['air/a','mini/b','off/c'].forEach(n=>connectSession(n)); opened=[];
+openLastOn('air'); openLastOn('air'); openLastOn('mini'); openLastOn('off'); openLastOn('new'); openLastOn('');
+sessions=[{name:'mini/b',online:true}]; openLastOn('air');
+console.log(opened.join(' '));"""
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True)
+        self.assertEqual(out.stdout.strip(), "air/a+ mini/b+", out.stderr)
 
 
 class TestMachineSide(HubCase):
