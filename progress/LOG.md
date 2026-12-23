@@ -2,6 +2,11 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-22 · KGTEH2HXKQ · CLAUDE.md written on this Mac
+- It holds the architecture, rules, test and deploy steps, and new sessions on this Mac load it by themselves. `.gitignore` keeps it out of the public repo, so the other Macs don't have it. `progress/` keeps the state and history.
+- Checked while writing: the hub's files match the repo byte for byte; 179 + 34 tests and ruff pass.
+- NAS work other than the hub moved to home-automation.
+
 ## 2026-12-22 · KGTEH2HXKQ · Hub page on a phone browser
 - Moving from Wi-Fi to mobile data can leave a socket that says OPEN but is dead. The hub page now pings the hub (on `online`, on return to the tab, every 15 s while visible) and reconnects after 4 s of silence. The hub answers in `_pump`; the ping never reaches a Mac. Hub only.
 - Phone layout: the sidebar button no longer covers the status text and stays above the keyboard; key row is taller; text fields are 16px so iOS doesn't zoom in.
