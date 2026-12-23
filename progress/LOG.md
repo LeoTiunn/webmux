@@ -2,6 +2,11 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-22 · MacBook Air M2 15 · On 2.4.1, joined the hub
+- `brew upgrade` took webmux 2.3.3 → 2.4.1, restarted with `brew services`; tmux sessions survived. Leo joined it through the hub's public address.
+- Verified: `localhost:3033/settings` → Hub says "connected", with live connections to port 9487. Not checked: the hub's own session list, and use away from home.
+- All three Macs are now joined.
+
 ## 2026-12-22 · MacBook Air M2 15 · State of this Air before joining the hub
 - Late entry for work done here on 2026-12-07 and 12-09, not logged at the time. This is "the other Air" in NOW.
 - Removed this Air's own `com.webmux.tunnel` LaunchAgent and the ssh forward that held :3033 (backup of the ssh config: `~/.ssh/config.bak.20261207122106`). webmux moved from port 13033 to 3033.
