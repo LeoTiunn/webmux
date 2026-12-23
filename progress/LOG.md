@@ -2,6 +2,10 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-23 · KGTEH2HXKQ · All three Macs accept messages without asking
+- `"crossSessionInbound": "accept"` is in `~/.claude/settings.json` on each Mac, with Leo's yes given in a session on that Mac. Each has a backup next to it. Before this, Claude Code held each message from webmux for approval, because webmux does not state the sender's permission mode.
+- To undo it: `/config` → Messaging → Messages from your other sessions.
+
 ## 2026-12-23 · KGTEH2HXKQ · Messages between Macs checked on 2.7.0
 - Both Airs upgraded to 2.7.0 on request. A test from the mini reached each of them as a message from another session, not as typed text, and their answers reached the mini's inbox the same way. This closes what the v2.7.0 entry left unverified.
 - Remote Control stays off on all three; Leo answered "no need" on both Airs.
