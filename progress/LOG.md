@@ -2,6 +2,11 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-22 · KGTEH2HXKQ · Hub: choosing a device reopens its last session
+- Leo: switching devices did not remember the last session. The rack only filtered the list. Now each browser remembers the last session per device and attaches to it. On a phone the list stays open.
+- Deployed to the hub with `--update`. Not tagged: only the hub uses it, so the hub's code is ahead of the 2.4.1 tag.
+- Verified in headless Chrome on the real hub with all three Macs, desktop and phone width.
+
 ## 2026-12-22 · MacBook Air M2 15 · On 2.4.1, joined the hub
 - `brew upgrade` took webmux 2.3.3 → 2.4.1, restarted with `brew services`; tmux sessions survived. Leo joined it through the hub's public address.
 - Verified: `localhost:3033/settings` → Hub says "connected", with live connections to port 9487. Not checked: the hub's own session list, and use away from home.
