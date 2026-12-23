@@ -6,6 +6,7 @@ Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with 
 - Moving from Wi-Fi to mobile data can leave a socket that says OPEN but is dead. The hub page now pings the hub (on `online`, on return to the tab, every 15 s while visible) and reconnects after 4 s of silence. The hub answers in `_pump`; the ping never reaches a Mac. Hub only.
 - Phone layout: the sidebar button no longer covers the status text and stays above the keyboard; key row is taller; text fields are 16px so iOS doesn't zoom in.
 - Checked on the live hub with Playwright WebKit (iPhone 15): typing, key row, drawer, simulated dead socket. Leo then used it on the iPhone over T-Mobile 5G, with and without iCloud Private Relay (the hub sees a relay address when it is on), and called it alright.
+- Typing lag: echo is 1 ms on the Mac mini, 13 ms through the hub, but over 10% of keys take about 100 ms. The spikes are the Mac mini's Wi-Fi (pinging the router shows them too); keep-awake traffic did not help. A network cable is the likely fix; Leo is fine with it as is.
 - Chrome's phone emulation (`setDeviceMetricsOverride`) draws the terminal at twice its size. WebKit does not; test the terminal's look there.
 
 ## 2026-12-22 · KGTEH2HXKQ · Remote copy works; local copy untouched
