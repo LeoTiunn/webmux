@@ -2,6 +2,11 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-23 · KGTEH2HXKQ · All three Macs on 2.6.1, upgraded by message
+- Both Airs upgraded themselves on request from the mini and reported back: 2.6.1, HTTP 200, tmux sessions kept. The 13 also saved the `/kt` skill; on the 15 auto mode blocked it.
+- The 13's first silence is explained: 2.5.0 messages didn't say how to reply.
+- Leo wants the behavior to be 100% that of sessions on one Mac. The Claude Code docs (cross-session-messaging) say Remote Control does this between machines with the same tools, through Anthropic's servers; the notice when a session goes idle stays local-only. `webmux send` types into the terminal, so it can't be identical.
+
 ## 2026-12-23 · KGTEH2HXKQ · v2.6.1: messages reach a working Claude
 - First real use between Macs: the mini asked both Airs to upgrade 2.5.0 → 2.6.0. The 15 did it and sent the result back. The 13 took the request but had not answered by the time of this entry.
 - Leo's requirement: work like sessions on the same Mac. So a message is typed in while Claude works too; waiting for idle was too careful. It waits only at a question or while someone types there (e361b6b, tag v2.6.1, tap 2783623, hub deployed).
