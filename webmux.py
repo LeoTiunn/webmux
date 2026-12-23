@@ -2982,7 +2982,6 @@ HTML = r"""<!DOCTYPE html>
 <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-web-links@0.11.0/lib/addon-web-links.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-canvas@0.7.0/lib/addon-canvas.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@xterm/addon-clipboard@0.1.0/lib/addon-clipboard.min.js"></script>
 <script>if(localStorage.getItem('webmux-theme')==='light')document.documentElement.classList.add('light');</script>
 <style>
   :root {
@@ -4030,6 +4029,28 @@ var lightTermTheme = {
   brightBlue: '#2d57c4', brightMagenta: '#8a32a8', brightCyan: '#0f7d80', brightWhite: '#1f1d1b'
 };
 
+function osc52Text(data) {
+  var b64 = data.slice(data.indexOf(';') + 1);
+  if (data.indexOf(';') < 0 || b64 === '?') return '';
+  try {
+    return new TextDecoder().decode(Uint8Array.from(atob(b64), function(c) { return c.charCodeAt(0); }));
+  } catch (e) { return ''; }
+}
+
+// Safari only allows a clipboard write during a click or key press, and the text comes
+// back from the far machine just after one. If refused, write it on the next one.
+var pendingCopy = '';
+function copyToDevice(text) {
+  if (!navigator.clipboard) return;   // plain http from another machine
+  pendingCopy = text;
+  navigator.clipboard.writeText(text).then(function() {
+    if (pendingCopy === text) pendingCopy = '';
+  }, function() {});
+}
+['pointerup', 'keydown'].forEach(function(type) {
+  document.addEventListener(type, function() { if (pendingCopy) copyToDevice(pendingCopy); }, true);
+});
+
 function initTerminal() {
   if (term) return;
   document.getElementById('font-size-display').textContent = termFontSize;
@@ -4061,17 +4082,19 @@ function initTerminal() {
   term.loadAddon(fitAddon);
   try { term.loadAddon(new WebLinksAddon.WebLinksAddon()); } catch(e) {}
 
-  // Remote-only: enable xterm's OSC 52 clipboard handling. Locally you copy by
-  // mouse-selecting (native, secure localhost), so we leave that path untouched.
-  // Over a remote origin the terminal has no selectable DOM text (Claude Code's
-  // fullscreen renderer paints to a canvas), but tmux/CC still emit the selection
-  // as an OSC 52 sequence on mouse-select. This addon is what turns that into
-  // navigator.clipboard.writeText — without it xterm 5.x drops OSC 52 entirely,
-  // which is why remote copy silently did nothing before.
+  // Remote only. On the machine itself Claude Code writes the clipboard directly, so
+  // that path stays untouched. Elsewhere the copied text arrives as OSC 52. Not xterm's
+  // own clipboard addon: it accepts only the target "c", and tmux sends an empty one
+  // (`52;;<base64>`), so it dropped every copy without a word. It also let programs in
+  // the terminal READ this device's clipboard ("?"), which is never answered here.
   var _h = location.hostname;
   var _isLocal = (_h === 'localhost' || _h === '127.0.0.1' || _h === '[::1]');
-  if (!_isLocal && window.ClipboardAddon) {
-    try { term.loadAddon(new ClipboardAddon.ClipboardAddon()); } catch(e) {}
+  if (!_isLocal) {
+    term.parser.registerOscHandler(52, function(data) {
+      var text = osc52Text(data);
+      if (text) copyToDevice(text);
+      return true;
+    });
   }
 
   if (document.body.classList.contains('light')) updateTerminalTheme(true);

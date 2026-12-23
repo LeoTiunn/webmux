@@ -2,6 +2,7 @@
 """Tests for the hub and the machine side of it. Run: python3 webmux_hub_test.py"""
 
 import asyncio
+import base64
 import inspect
 import json
 import os
@@ -222,6 +223,19 @@ sessions=[{name:'mini/b',online:true}]; openLastOn('air');
 console.log(opened.join(' '));"""
         out = subprocess.run(["node", "-e", js], capture_output=True, text=True)
         self.assertEqual(out.stdout.strip(), "air/a+ mini/b+", out.stderr)
+
+
+class TestRemoteCopy(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_osc52_forms(self):
+        """tmux sends an empty target; a read request must never be answered."""
+        src = Path(wm.__file__).read_text()
+        fn = src[src.index("function osc52Text("):src.index("// Safari only allows")]
+        b64 = base64.b64encode("複製 ok".encode()).decode()
+        js = fn + "console.log(JSON.stringify([';%s','c;%s','?','c;?',';?',';%%%%',';'].map(osc52Text)))" % (b64, b64)
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True)
+        self.assertEqual(json.loads(out.stdout or "0"), ["複製 ok", "複製 ok", "", "", "", "", ""], out.stderr)
+        self.assertNotIn("clipboard.readText", src)
 
 
 class TestMachineSide(HubCase):
