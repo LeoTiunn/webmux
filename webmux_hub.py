@@ -280,6 +280,22 @@ async def hub_terminal_ws(request):
     return ws
 
 
+async def hub_agent_send(request):
+    """One machine's message for a session on another. Not stored here."""
+    bad = wm._reject_cross_origin(request)
+    if bad is not None:
+        return bad
+    b = await request.json()
+    dev, name = _split_session(b.get("to"))
+    if dev is None or not name:
+        return web.json_response({"ok": False, "error": "no such device on the hub"})
+    sender = "%s/%s" % (request["device"], b.get("from") or "unknown")
+    res = await dev.ask("send", timeout=30, session=name, sender=sender, text=b.get("text"))
+    if res.get("error") == "unknown operation":
+        res = {"ok": False, "error": "webmux on that machine is too old; update it to 2.5.0"}
+    return web.json_response(res)
+
+
 async def hub_agent_upload(request):
     """The machine collects the browser's upload; the body is never stored here."""
     fut = _claim_dialback(request)
@@ -563,6 +579,7 @@ def _build_hub_app():
     app.router.add_get("/agent/ws", hub_agent_ws)
     app.router.add_get("/agent/terminal", hub_agent_terminal)
     app.router.add_get("/agent/upload", hub_agent_upload)
+    app.router.add_post("/agent/send", hub_agent_send)
     app.router.add_get("/ws/terminal", hub_terminal_ws)
     app.router.add_get("/api/devices", hub_devices)
     app.router.add_get("/api/sessions", hub_sessions)

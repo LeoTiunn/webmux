@@ -141,6 +141,18 @@ machine's `localhost:3033/settings` under **Hub**.
 fast-forwards clean ones, and pushes commits already made. It never commits, merges,
 stashes or forces.
 
+**Message another session:** a Claude session can hand work to one on any joined machine.
+The text arrives as a prompt, headed by where it came from:
+
+```bash
+webmux send 'https://hub.example.com:9487/#air-13%2Fwebmux' notes.md   # the session's address
+echo "tests pass, please release" | webmux send air-13/webmux
+```
+
+It is sent only to a Claude waiting at its prompt; a busy one, a permission question or a
+plain shell is refused. Both machines and the hub need 2.5.0. To refuse messages from other
+machines, turn off **Settings → Messages**.
+
 **Clients:** a native client signs in with `POST /login` (`username`, `password`, `code`)
 and keeps the `webmux_session` cookie. Session names are `<device>/<name>`.
 `/ws/terminal?session=&cols=&rows=` carries raw bytes in binary frames and
@@ -161,6 +173,7 @@ All settings at **http://localhost:3033/settings**. Stored in `~/.config/webmux/
 | `WEBMUX_RESTORE` | on | Recreate saved sessions at startup after a reboot |
 | `WEBMUX_SNAPSHOT_INTERVAL` | 60 | Seconds between session-list snapshots |
 | `WEBMUX_RESTORE_STAGGER` | 1.5 | Seconds between each session resume |
+| `WEBMUX_RECEIVE` | on | Accept `webmux send` from other machines on the hub |
 | `WEBMUX_REMOTE` | *(off)* | `1` enables the HTTPS listener for other devices |
 | `WEBMUX_REMOTE_PORT` | 3034 | Port of that listener |
 | `WEBMUX_REMOTE_ALLOW` | *(empty)* | Allowed network, e.g. `192.168.1.0/24`. Required; must be a private range |

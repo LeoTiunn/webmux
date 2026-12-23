@@ -2,7 +2,7 @@
 """webmux — Browser-based tmux terminal client.
 Full xterm.js terminal emulator connected to tmux sessions via WebSocket."""
 
-__version__ = "2.4.2"
+__version__ = "2.5.0"
 
 import asyncio
 import base64
@@ -23,6 +23,8 @@ import subprocess
 import sys
 import termios
 import time
+import urllib.error
+import urllib.request
 from collections import deque
 from pathlib import Path
 # Referenced only from `# type:` comments (31 uses), which Python never evaluates —
@@ -30,7 +32,7 @@ from pathlib import Path
 # for the annotations to resolve under a type checker; `ruff --fix` removed it once
 # and the loss is invisible at runtime, which is exactly why this note is here.
 from typing import Dict, List, Optional, Tuple  # noqa: F401
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import aiohttp
 from aiohttp import web
@@ -1868,7 +1870,7 @@ _PUBLIC_PATHS = ("/manifest.webmanifest", "/icon-192.png", "/icon-512.png",
 
 # Refused to a remote peer even when logged in: these change the server itself.
 _LOCAL_ONLY_PATHS = ("/settings", "/api/update", "/api/update/check",
-                     "/api/sessions/restart-all", "/hub/join")
+                     "/api/sessions/restart-all", "/api/send", "/hub/join")
 
 
 @web.middleware
@@ -2115,7 +2117,7 @@ async def handle_settings(request):
         lines = env_file.read_text().splitlines() if env_file.exists() else []
         errors = _remote_settings_errors(data, lines)
         for key in ("WEBMUX_PORT", "WEBMUX_DEV_ROOT", "WEBMUX_CMD", "WEBMUX_RESTORE",
-                    "WEBMUX_AUTOSYNC", "WEBMUX_REMOTE", "WEBMUX_REMOTE_PORT", "WEBMUX_REMOTE_ALLOW",
+                    "WEBMUX_AUTOSYNC", "WEBMUX_RECEIVE", "WEBMUX_REMOTE", "WEBMUX_REMOTE_PORT", "WEBMUX_REMOTE_ALLOW",
                     "WEBMUX_REMOTE_VPN",
                     "WEBMUX_USER", "WEBMUX_SESSION_DAYS"):
             val = data.get(key, "")
@@ -2230,6 +2232,9 @@ def _settings_html(msg=""):
     c_sync = cfg.get("WEBMUX_AUTOSYNC", "").lower() in ("1", "on", "true", "yes")
     sync_cls = "settings-toggle on" if c_sync else "settings-toggle"
     sync_val = "on" if c_sync else "off"
+    c_recv = cfg.get("WEBMUX_RECEIVE", "on").lower() not in ("0", "off", "false", "no")
+    recv_cls = "settings-toggle on" if c_recv else "settings-toggle"
+    recv_val = "on" if c_recv else "off"
     hub_url = _read_json(HUB_FILE, {}).get("url", "")
     hub_status = "not joined"
     if hub_url:
@@ -2362,6 +2367,13 @@ def _settings_html(msg=""):
     <button type="button" class="%s"
       onclick="var v=this.classList.toggle('on'); this.previousElementSibling.value=v?'on':'off'"></button>
     <span class="settings-suffix">pull and push committed work of open projects</span>
+  </div>
+  <div class="settings-row">
+    <span class="settings-label">Messages</span>
+    <input type="hidden" name="WEBMUX_RECEIVE" value="%s">
+    <button type="button" class="%s"
+      onclick="var v=this.classList.toggle('on'); this.previousElementSibling.value=v?'on':'off'"></button>
+    <span class="settings-suffix">let Claude on your other machines message sessions here</span>
   </div>
   <div class="settings-section">Remote Access</div>
   <div class="settings-row">
@@ -2580,6 +2592,7 @@ function loadDir(path) {
 </body></html>""" % (
         msg, c_port, esc(c_dev_root), esc(c_cmd), restore_val, restore_cls,
         sync_val, sync_cls,
+        recv_val, recv_cls,
         remote_val, remote_cls, esc(remote_status), esc(c_remote_port), esc(c_allow),
         esc(c_vpn),
         esc(c_user), pass_hint, esc(c_days), esc(c_cert), esc(c_key), hub_status,
@@ -6243,6 +6256,160 @@ async def api_sync_session(request):
     return web.json_response({"ok": True})
 
 
+# --- Sending a message to a session, here or on another machine ------------------
+#
+# `webmux send <link>` hands text to the webmux on this machine, which delivers it
+# here or passes it to the hub. The machine that owns the session does the typing:
+#   1. Only to a Claude waiting at its prompt. On a permission question the Enter
+#      would be the answer, and in a shell the text would run.
+#   2. Control characters are removed, so the text cannot end the paste early and
+#      press keys of its own.
+#   3. The first line says where it came from. The hub fills in the machine, from its
+#      token, so a machine cannot pose as another.
+
+RECEIVE = os.environ.get("WEBMUX_RECEIVE", "on").lower() not in ("0", "off", "false", "no")
+SEND_MAX = 100000
+_PROMPT_STATES = ("", "idle", "shell")   # shell: at the prompt, a background command runs
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def parse_session_link(raw):
+    # type: (str) -> Tuple[str, str, str]
+    """A session's address in the browser, `<device>/<session>`, or a session here
+    -> (site or "", device or "", session). An empty session means not understood."""
+    raw, site = (raw or "").strip(), ""
+    if "://" in raw:
+        try:
+            u = urlparse(raw)
+            host, port = u.hostname or "", u.port
+        except ValueError:
+            return "", "", ""
+        raw = unquote(u.fragment)
+        if host not in _LOCAL_HOSTS:
+            site = "%s://%s:%d" % (u.scheme, host, port or 443)
+    dev, slash, name = raw.rpartition("/")
+    if safe_session(name) != name or (slash and safe_session(dev) != dev) or (site and not dev):
+        return "", "", ""
+    return site, dev, name
+
+
+async def deliver_message(name, text, sender):
+    # type: (str, str, str) -> Dict
+    """Type a message into the Claude in session `name`, and see that it starts."""
+    text = _CONTROL_RE.sub("", (text or "").replace("\r\n", "\n").replace("\r", "\n")).strip()
+    if not text:
+        return {"ok": False, "error": "nothing to send"}
+    if len(text) > SEND_MAX:
+        return {"ok": False, "error": "too long (%d characters at most)" % SEND_MAX}
+    sender = re.sub(r"[^A-Za-z0-9_/-]", "", sender or "")[:120] or "unknown"
+
+    def find():
+        return next((s for s in get_tmux_sessions() if s["name"] == name), None)
+    s = await _in_thread(find)
+    if s is None:
+        return {"ok": False, "error": "no such session"}
+    if not s.get("claude_pid"):
+        return {"ok": False, "error": "no Claude is running in that session"}
+    if s.get("claude_status") not in _PROMPT_STATES:
+        return {"ok": False, "busy": True, "error": "Claude is %s there; nothing was sent"
+                % ("still working" if s["claude_status"] == "busy" else s["claude_status"])}
+    message = ("[webmux] Message from the Claude session %s, not typed by the user:\n\n%s"
+               % (sender, text))
+    buf = "webmux-" + os.urandom(6).hex()
+    try:
+        leave_copy_mode(name)
+        _send_keys(name, "C-u")
+        subprocess.run(["tmux", "load-buffer", "-b", buf, "-"], input=message,
+                       check=True, capture_output=True, text=True, timeout=5)
+        subprocess.run(["tmux", "paste-buffer", "-p", "-d", "-b", buf, "-t", name],
+                       check=True, capture_output=True, text=True, timeout=5)
+        await asyncio.sleep(0.7)   # an Enter on the heels of a paste is taken as part of it
+        _send_keys(name, "Enter")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return {"ok": False, "error": "tmux did not accept the message"}
+    for _ in range(20):
+        await asyncio.sleep(0.3)
+        s = await _in_thread(find)
+        if s and s.get("claude_status") == "busy":
+            return {"ok": True, "started": True}
+    return {"ok": True, "started": False}
+
+
+async def api_send(request):
+    """`webmux send`. This machine only: a remote page has the terminal itself."""
+    bad = _reject_cross_origin(request)
+    if bad is not None:
+        return bad
+    if not check_auth(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    b = await request.json()
+    site, dev, name = parse_session_link(str(b.get("to", "")))
+    text, sender = str(b.get("text", "")), str(b.get("from", ""))
+    if not name:
+        return web.json_response({"ok": False, "error": "not a session link"}, status=400)
+    if not dev or (dev == _agent_status["device"] and not site):
+        return web.json_response(await deliver_message(name, text, sender))
+    hub, out = _read_json(HUB_FILE, {}).get("url", ""), _agent_status.get("out")
+    if site and parse_session_link(hub + "/#x/x")[0] != site:
+        return web.json_response({"ok": False, "error": "that link is not on the hub this "
+                                  "machine joined"})
+    if out is None or out.closed:
+        return web.json_response({"ok": False, "error": "this machine is not connected to a hub"})
+    try:
+        async with out.post(hub + "/agent/send", timeout=aiohttp.ClientTimeout(total=40),
+                            json={"to": dev + "/" + name, "from": sender, "text": text}) as r:
+            if r.status == 404:
+                return web.json_response({"ok": False, "error": "the hub needs an update"})
+            return web.json_response(await r.json())
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+        return web.json_response({"ok": False, "error": "no answer from the hub (%s); it may "
+                                  "or may not have been sent" % type(e).__name__})
+
+
+def send_command(args):
+    # type: (List[str]) -> int
+    """`webmux send <link> [file]`: the text comes from the file, or from stdin."""
+    if not 1 <= len(args) <= 2 or args[0].startswith("-"):
+        print("usage: webmux send <session link | device/session | session> [file]\n"
+              "       (without a file, the text is read from stdin)", file=sys.stderr)
+        return 2
+    try:
+        text = Path(args[1]).read_text(encoding="utf-8") if len(args) == 2 \
+            else sys.stdin.buffer.read().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        print("webmux send: %s" % e, file=sys.stderr)
+        return 2
+    sender = ""
+    if os.environ.get("TMUX_PANE"):
+        try:
+            sender = subprocess.run(
+                ["tmux", "display-message", "-p", "-t", os.environ["TMUX_PANE"], "#S"],
+                capture_output=True, text=True, timeout=5).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    req = urllib.request.Request(  # noqa: S310  (a literal http://127.0.0.1)
+        "http://127.0.0.1:%d/api/send" % PORT, method="POST",
+        data=json.dumps({"to": args[0], "from": sender, "text": text}).encode(),
+        headers={"Content-Type": "application/json"})
+    try:
+        # No proxy: this is loopback, whatever http_proxy says.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=60) as r:
+                res = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            res = json.loads(e.read())
+    except (OSError, ValueError) as e:
+        print("webmux send: no usable answer from webmux on this machine: %s" % e, file=sys.stderr)
+        return 1
+    if not res.get("ok"):
+        print("not sent: %s" % res.get("error", "unknown error"), file=sys.stderr)
+        return 1
+    print("sent, and Claude started on it" if res.get("started") else
+          "typed into the session, but Claude has not started; check it there")
+    return 0
+
+
 # --- Auto-sync ---------------------------------------------------------------------
 #
 # Moves COMMITTED work between machines through each repo's own upstream. It only
@@ -6377,7 +6544,8 @@ def decode_join(text):
     return {"url": d["url"].rstrip("/"), "token": d["token"], "ca": d["ca"]} if ok else None
 
 
-_agent_status = {"state": "off", "device": ""}
+# out: the open connection's HTTP session, with our token and the verified certificate.
+_agent_status = {"state": "off", "device": "", "out": None}  # type: Dict
 _key_dirs = {}    # type: Dict[str, List[str]]  # project key -> directories here
 _conv_dirs = {}   # type: Dict[str, str]        # conversation id -> its directory
 
@@ -6467,6 +6635,13 @@ async def _op_sync(local, out, url, m):
     return await _local_post(local, "/api/sessions/sync", {"session": m.get("session")})
 
 
+async def _op_send(local, out, url, m):
+    if not RECEIVE:
+        return {"ok": False, "error": "that machine does not accept messages (its Settings)"}
+    return await deliver_message(safe_session(m.get("session") or ""), str(m.get("text") or ""),
+                                 str(m.get("sender") or ""))
+
+
 def _ports_to_hub(port):
     # type: (int) -> Dict[int, int]
     """Local port -> pid, for this user's open connections to the hub's port."""
@@ -6519,7 +6694,7 @@ async def _op_terminal(local, out, url, m):
 # The complete list of what a hub may ask a machine to do.
 _AGENT_OPS = {"conversations": _op_conversations, "progress": _op_progress,
               "create": _op_create, "create_project": _op_create_project,
-              "close": _op_close, "sync": _op_sync, "upload": _op_upload,
+              "close": _op_close, "sync": _op_sync, "send": _op_send, "upload": _op_upload,
               "terminal": _op_terminal, "browser_here": _op_browser_here}
 
 
@@ -6584,7 +6759,7 @@ async def _agent_connect(cfg):
             aiohttp.ClientSession(timeout=timeout) as local:
         async with out.ws_connect(cfg["url"] + "/agent/ws", heartbeat=20,
                                   max_msg_size=_AGENT_MAX_MSG) as ws:
-            _agent_status["state"] = "connected"
+            _agent_status.update(state="connected", out=out)
             tasks.add(asyncio.ensure_future(_agent_push(ws)))
             try:
                 async for msg in ws:
@@ -6598,6 +6773,7 @@ async def _agent_connect(cfg):
                     tasks.add(t)
                     t.add_done_callback(tasks.discard)
             finally:
+                _agent_status["out"] = None
                 for t in list(tasks):
                     t.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
@@ -6671,6 +6847,7 @@ def _build_app():
     app.router.add_post("/api/projects/create", api_create_project)
     app.router.add_post("/api/sessions/close", api_close_session)
     app.router.add_post("/api/sessions/sync", api_sync_session)
+    app.router.add_post("/api/send", api_send)
     app.router.add_get("/api/progress", api_progress)
     app.router.add_post("/hub/join", handle_hub_join)
     app.router.add_post("/api/upload", api_upload)
@@ -6742,6 +6919,8 @@ async def _on_startup(app):
 
 
 def main():
+    if sys.argv[1:2] == ["send"]:
+        sys.exit(send_command(sys.argv[2:]))
     # Reap pty children even when the WebSocket teardown never runs (cancelled
     # task, child exiting on its own). Installed before serving so no connection
     # can pre-date it.

@@ -285,7 +285,7 @@ class TestMachineSide(HubCase):
 
     def test_the_hub_cannot_ask_for_anything_else(self):
         self.assertEqual(sorted(wm._AGENT_OPS), ["browser_here", "close", "conversations", "create",
-                         "create_project", "progress", "sync", "terminal", "upload"])
+                         "create_project", "progress", "send", "sync", "terminal", "upload"])
         ws = mock.Mock(closed=False, send_json=mock.AsyncMock())
         run(wm._agent_answer(ws, None, None, "", {"op": "settings", "id": "1"}))
         self.assertFalse(ws.send_json.call_args[0][0]["data"]["ok"])
@@ -329,6 +329,100 @@ class TestMachineSide(HubCase):
                   "https://user:tok@github.com/Leo/x.git", "ssh://git@github.com:22/Leo/x"):
             self.assertEqual(wm.normalize_remote(u), "github.com/Leo/x")
         self.assertEqual(wm.normalize_remote("garbage"), "")
+
+
+class TestSendMessage(HubCase):
+    IDLE = {"name": "s", "claude_pid": 1, "claude_status": "idle"}
+
+    def deliver(self, session, text="hi", after="busy"):
+        """-> (reply, keys typed, pasted text). After Enter the status is [after]."""
+        keys, pasted = [], []
+
+        def tmux(cmd, **kw):
+            if cmd[1] == "load-buffer":
+                pasted.append(kw["input"])
+            return mock.Mock(stdout="")
+
+        def sessions():
+            return [dict(session, claude_status=after) if ("Enter",) in keys else session]
+        with mock.patch.object(wm, "get_tmux_sessions", side_effect=sessions), \
+                mock.patch.object(wm, "_send_keys", side_effect=lambda *a: keys.append(a[1:])), \
+                mock.patch.object(wm, "leave_copy_mode"), \
+                mock.patch.object(wm.subprocess, "run", side_effect=tmux), \
+                mock.patch.object(wm.asyncio, "sleep", mock.AsyncMock()):
+            return run(wm.deliver_message("s", text, "air/x")), keys, pasted
+
+    def test_links(self):
+        for raw, want in (
+                ("https://h.example:9487/#air-13%2Fwebmux", ("https://h.example:9487", "air-13", "webmux")),
+                ("http://localhost:3033/#webmux", ("", "", "webmux")),
+                ("air-13/webmux", ("", "air-13", "webmux")), ("webmux", ("", "", "webmux")),
+                ("https://h.example:9487/#webmux", ("", "", "")),
+                ("https://h.example:9487/", ("", "", "")), ("https://h:bad/#a%2Fb", ("", "", "")),
+                ("-t", ("", "", "")), ("a/b/c", ("", "", "")), ("", ("", "", ""))):
+            self.assertEqual(wm.parse_session_link(raw), want, raw)
+
+    def test_typed_only_at_the_prompt(self):
+        for status in ("idle", "shell", ""):
+            res, keys, pasted = self.deliver(dict(self.IDLE, claude_status=status))
+            self.assertEqual(res, {"ok": True, "started": True})
+            self.assertEqual(keys[-1], ("Enter",))
+        for s in (dict(self.IDLE, claude_status="busy"), dict(self.IDLE, claude_status="waiting"),
+                  dict(self.IDLE, claude_pid=None), dict(self.IDLE, name="other")):
+            res, keys, pasted = self.deliver(s)
+            self.assertFalse(res["ok"])
+            self.assertEqual((keys, pasted), ([], []))
+
+    def test_text_cannot_leave_the_paste(self):
+        _, _, (typed,) = self.deliver(self.IDLE, "a\x1b[201~\r!rm\x03\x9b\n\tb")
+        self.assertTrue(typed.startswith("[webmux] Message from the Claude session air/x,"))
+        self.assertTrue(typed.endswith("a[201~\n!rm\n\tb"), repr(typed))
+
+    def test_not_started_is_not_reported_as_started(self):
+        self.assertEqual(self.deliver(self.IDLE, after="idle")[0], {"ok": True, "started": False})
+
+    def test_empty_and_too_long(self):
+        for text in ("", " \n", "\x1b", "x" * (wm.SEND_MAX + 1)):
+            self.assertFalse(self.deliver(self.IDLE, text)[0]["ok"])
+
+    def test_receiving_can_be_turned_off(self):
+        with mock.patch.object(wm, "RECEIVE", False), \
+                mock.patch.object(wm, "deliver_message") as deliver:
+            self.assertFalse(run(wm._op_send(None, None, "", {"session": "s", "text": "x"}))["ok"])
+            deliver.assert_not_called()
+
+    def relay(self, body, reply):
+        did, _ = hub.add_device("Air")
+        dev = hub._device(did)
+        dev.ask = mock.AsyncMock(return_value=reply)
+        r = self.req("POST", "/agent/send")
+        r["device"] = "mini"
+        r.json = mock.AsyncMock(return_value=body)
+        return json.loads(run(hub.hub_agent_send(r)).body), dev.ask
+
+    def test_the_hub_names_the_sending_machine(self):
+        res, ask = self.relay({"to": "air/s", "from": "x", "text": "t", "device": "fake"}, {"ok": True})
+        self.assertTrue(res["ok"])
+        self.assertEqual(ask.call_args[1]["sender"], "mini/x")
+
+    def test_an_older_machine_is_named_as_the_reason(self):
+        res, _ = self.relay({"to": "air/s"}, {"ok": False, "error": "unknown operation"})
+        self.assertIn("update it", res["error"])
+        res, ask = self.relay({"to": "ghost/s"}, {"ok": True})
+        self.assertFalse(res["ok"])
+        ask.assert_not_called()
+
+    def test_our_token_goes_only_to_our_hub(self):
+        wm._write_private_json(wm.HUB_FILE, {"url": "https://h.example:9487"})
+        out = mock.Mock(closed=False)
+        r = self.req("POST", "/api/send", peer="127.0.0.1")
+        r.json = mock.AsyncMock(return_value={"to": "https://evil.example:9487/#air%2Fs", "text": "x"})
+        with mock.patch.dict(wm._agent_status, out=out, device="mini"):
+            self.assertFalse(json.loads(run(wm.api_send(r)).body)["ok"])
+        out.post.assert_not_called()
+
+    def test_send_is_refused_to_a_remote_page(self):
+        self.assertIn("/api/send", wm._LOCAL_ONLY_PATHS)
 
 
 class TestCloseSession(unittest.TestCase):
