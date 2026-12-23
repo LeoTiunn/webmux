@@ -389,16 +389,16 @@ class TestSendMessage(HubCase):
                 ("-t", ("", "", "")), ("a/b/c", ("", "", "")), ("", ("", "", ""))):
             self.assertEqual(wm.parse_session_link(raw), want, raw)
 
-    def test_typed_only_at_the_prompt_and_waits_otherwise(self):
-        for status in ("idle", "shell", ""):
+    def test_typed_like_a_person_would_and_waits_otherwise(self):
+        for status in ("idle", "shell"):
             self.status(status)
             self.assertEqual(self.send(), {"ok": True, "started": True})
             self.assertEqual(self.keys[-1], ("Enter",))
+        self.assertTrue(self.send()["working"])
         self.keys.clear()
-        for status in ("busy", "waiting"):
-            self.status(status)
-            self.assertTrue(self.send()["queued"])
-            self.step()
+        self.status("waiting")
+        self.assertTrue(self.send()["queued"])
+        self.step()
         self.status("idle")
         self.typing = True
         self.step()
@@ -411,8 +411,29 @@ class TestSendMessage(HubCase):
         self.assertFalse(self.send()["ok"])
         self.assertEqual(self.keys, [])
 
-    def test_queue_keeps_order_and_types_once(self):
+    def test_no_enter_when_a_question_comes_up_after_the_paste(self):
+        def ask(*a):
+            self.status("waiting")
         self.status("busy")
+        with mock.patch.object(wm.asyncio, "sleep", mock.AsyncMock(side_effect=ask)):
+            self.assertTrue(self.send(notify=True)["queued"])
+        self.assertNotIn(("Enter",), self.keys)
+        self.status("busy")
+        with mock.patch.object(wm.asyncio, "sleep", mock.AsyncMock(side_effect=ask)):
+            self.step()
+        self.assertNotIn(("Enter",), self.keys)
+        self.status("busy")
+        self.step()
+        self.assertEqual(self.keys.count(("Enter",)), 1)
+        self.assertEqual(wm._mail()["queue"], [])
+
+    def test_no_enter_at_a_start_up_question(self):
+        self.status("")             # "Trust this folder?": no state yet, and Enter is No
+        self.assertIn("not started", self.send()["why"])
+        self.assertEqual(self.keys, [])
+
+    def test_queue_keeps_order_and_types_once(self):
+        self.status("waiting")
         self.send("one")
         self.send("two")
         self.status("idle")
@@ -425,7 +446,7 @@ class TestSendMessage(HubCase):
         self.assertEqual([p.split()[-1] for p in self.pasted], ["one", "two", "three"])
 
     def test_a_message_that_waited_too_long_is_reported(self):
-        self.status("busy")
+        self.status("waiting")
         self.send()
         with mock.patch.object(wm, "MAIL_KEEP", -1):
             (to, frm, said), = self.step()
@@ -440,6 +461,7 @@ class TestSendMessage(HubCase):
         self.assertIn("ask the user", self.step()[0][2])
         self.assertEqual(self.step(), [], "asked twice")
         self.status("idle")
+        self.assertEqual(self.step(), [], "idle for a moment is not done")
         self.assertIn("finished", self.step()[0][2])
         self.assertEqual(self.step(), [])
 
@@ -455,6 +477,7 @@ class TestSendMessage(HubCase):
     def test_a_notice_waits_for_a_sleeping_machine(self):
         self.send(notify=True)
         self.status("idle")
+        self.step()
         self.assertEqual(len(self.step({"ok": False, "error": "that device is offline"})), 1)
         self.assertEqual(self.step(), [], "tried again at once")
         later = time.time() + 61
@@ -466,6 +489,7 @@ class TestSendMessage(HubCase):
         self.send(notify=True)
         self.status("idle")
         offline = {"ok": False, "error": "that device is offline"}
+        self.step()
         self.step(offline)
         with mock.patch.object(wm.time, "time", return_value=time.time() + wm.MAIL_KEEP + 61), \
                 mock.patch("sys.stderr"):

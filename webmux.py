@@ -2,7 +2,7 @@
 """webmux — Browser-based tmux terminal client.
 Full xterm.js terminal emulator connected to tmux sessions via WebSocket."""
 
-__version__ = "2.6.0"
+__version__ = "2.6.1"
 
 import asyncio
 import base64
@@ -6259,8 +6259,8 @@ async def api_sync_session(request):
 #
 # `webmux send <link>` hands text to the webmux on this machine, which delivers it
 # here or passes it to the hub. The machine that owns the session does the typing:
-#   1. Only to a Claude waiting at its prompt. On a permission question the Enter
-#      would be the answer, and in a shell the text would run. Until then it waits.
+#   1. Only to a Claude that is idle or working, which takes input like yours. On a
+#      question the Enter would be the answer, and in a shell the text would run.
 #   2. Control characters are removed, so the text cannot end the paste early and
 #      press keys of its own.
 #   3. The first line says where it came from. The hub fills in the machine, from its
@@ -6269,7 +6269,8 @@ async def api_sync_session(request):
 
 RECEIVE = os.environ.get("WEBMUX_RECEIVE", "on").lower() not in ("0", "off", "false", "no")
 SEND_MAX = 100000
-_PROMPT_STATES = ("", "idle", "shell")   # shell: at the prompt, a background command runs
+_PROMPT_STATES = ("idle", "shell")   # shell: at the prompt, a background command runs
+_INPUT_STATES = _PROMPT_STATES + ("busy",)
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
@@ -6344,16 +6345,21 @@ def _why_wait(s):
     """Why a message cannot be typed into this session now; empty when it can."""
     if not s or not s.get("claude_pid"):
         return "no Claude is running there"
-    if s.get("claude_status") not in _PROMPT_STATES:
-        return {"busy": "Claude is working there", "waiting": "Claude is waiting there for the "
-                "user's answer"}.get(s["claude_status"], "Claude is " + s["claude_status"])
+    if not s.get("claude_status"):      # e.g. at "Trust this folder?", where Enter means exit
+        return "Claude has not started up there yet"
+    if s["claude_status"] not in _INPUT_STATES:
+        return "Claude is waiting there for the user's answer" \
+            if s["claude_status"] == "waiting" else "Claude is " + s["claude_status"]
     return "someone is typing there" if _someone_typing(s["name"]) else ""
 
 
 async def _type_message(name, message):
     # type: (str, str) -> Dict
-    """Type into the Claude in session `name`, and see that it starts."""
+    """Type into the Claude in session `name`, and see that it starts. `held`: a question
+    came up before the Enter, so it was not pressed and the message must wait."""
     buf = "webmux-" + os.urandom(6).hex()
+    s = await _in_thread(_find_session, name) or {}
+    working = s.get("claude_status") == "busy"
     try:
         leave_copy_mode(name)
         _send_keys(name, "C-u")
@@ -6362,9 +6368,14 @@ async def _type_message(name, message):
         subprocess.run(["tmux", "paste-buffer", "-p", "-d", "-b", buf, "-t", name],
                        check=True, capture_output=True, text=True, timeout=5)
         await asyncio.sleep(0.7)   # an Enter on the heels of a paste is taken as part of it
+        s = await _in_thread(_find_session, name) or {}
+        if not s.get("claude_pid") or s.get("claude_status") not in _INPUT_STATES:
+            return {"ok": False, "held": True}
         _send_keys(name, "Enter")
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return {"ok": False, "error": "tmux did not accept the message"}
+    if working:
+        return {"ok": True, "started": True, "working": True}
     for _ in range(20):
         await asyncio.sleep(0.3)
         s = await _in_thread(_find_session, name)
@@ -6379,7 +6390,7 @@ def _watch(mail, item, started):
         mail["watch"] = [w for w in mail["watch"]
                          if (w["session"], w["to"]) != (item["session"], item["sender"])]
         mail["watch"].append({"session": item["session"], "to": item["sender"],
-                              "at": time.time(), "busy": started, "asked": False})
+                              "at": time.time(), "busy": started, "asked": False, "idle": 0})
 
 
 async def deliver_message(name, text, sender, notify=False, notice=False):
@@ -6420,11 +6431,11 @@ async def deliver_message(name, text, sender, notify=False, notice=False):
         mail = _mail()
         why = "other messages are waiting" if any(q["session"] == name for q in mail["queue"]) \
             else await _in_thread(lambda: _why_wait(_find_session(name)))
-        if why:
+        res = {} if why else await _type_message(name, item["message"])
+        if why or res.get("held"):
             mail["queue"].append(item)
             _write_private_json(MAIL_FILE, mail)
-            return {"ok": True, "queued": True, "why": why}
-        res = await _type_message(name, item["message"])
+            return {"ok": True, "queued": True, "why": why or "Claude just asked the user something"}
         if res["ok"] and item["notify"]:
             _watch(mail, item, res["started"])
             _write_private_json(MAIL_FILE, mail)
@@ -6450,13 +6461,17 @@ async def _mail_step():
             if not s.get("claude_pid"):
                 said = "Claude is no longer running there."
             elif status == "busy":
-                w["busy"], w["asked"] = True, False
+                w.update(busy=True, asked=False, idle=0)
             elif status not in _PROMPT_STATES:
                 if not w["asked"]:
                     tell(w, "It stopped to ask the user something, and waits for the answer "
                             "in its own window.")
                 w["busy"] = w["asked"] = True
             elif w["busy"]:
+                # Twice in a row: between two queued prompts Claude is idle for a moment.
+                w["idle"] = w.get("idle", 0) + 1
+                if w["idle"] < 2:
+                    continue
                 said = "It finished its turn and sent no reply. Its answer is in its own window."
             elif now - w["at"] > 60:
                 said = "It has not started on your message."
@@ -6482,7 +6497,10 @@ async def _mail_step():
             mail["queue"].remove(q)
             _write_private_json(MAIL_FILE, mail)
             res = await _type_message(q["session"], q["message"])
-            if res["ok"]:
+            if res.get("held"):
+                mail["queue"].insert(0, q)
+                _write_private_json(MAIL_FILE, mail)    # it was taken off the disk above
+            elif res["ok"]:
                 _watch(mail, q, res["started"])
         if json.dumps(mail) != before:
             _write_private_json(MAIL_FILE, mail)
@@ -6640,7 +6658,8 @@ def send_command(args):
         print("queued: %s. It is typed in when that session is free (kept %d minutes)"
               % (res.get("why"), MAIL_KEEP // 60))
     else:
-        print("sent, and Claude started on it" if res.get("started") else
+        print("sent; Claude is working there and reads it as it goes" if res.get("working") else
+              "sent, and Claude started on it" if res.get("started") else
               "typed into the session, but Claude has not started; check it there")
     return 0
 

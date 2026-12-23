@@ -151,8 +151,8 @@ webmux send --notify air-13/webmux request.md        # or paste the session's we
 echo "tests pass" | webmux send mac-mini/webmux
 ```
 
-- It is typed only at an idle Claude prompt. While Claude works, waits for your answer, or
-  you are typing there, the message is queued on that machine for up to an hour.
+- It is typed in like your own input, also while Claude works. While Claude waits for your
+  answer, or you are typing there, the message is queued on that machine for up to an hour.
 - `--notify` tells the sender when the other session finishes without replying, stops to ask
   you something, or its machine goes offline.
 - A machine that is offline is reported at once; nothing is kept for it.
