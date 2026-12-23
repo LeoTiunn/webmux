@@ -332,25 +332,52 @@ class TestMachineSide(HubCase):
 
 
 class TestSendMessage(HubCase):
-    IDLE = {"name": "s", "claude_pid": 1, "claude_status": "idle"}
+    """A fake tmux: Enter makes the session busy, and `status` is what Claude reports."""
 
-    def deliver(self, session, text="hi", after="busy"):
-        """-> (reply, keys typed, pasted text). After Enter the status is [after]."""
-        keys, pasted = [], []
+    def setUp(self):
+        super().setUp()
+        self.rows = {"s": {"name": "s", "claude_pid": 1, "claude_status": "idle"}}
+        self.keys, self.pasted, self.typing, self.starts = [], [], False, True
+
+        def send_keys(name, *k):
+            self.keys.append(k)
+            if k == ("Enter",) and self.starts:
+                self.rows[name]["claude_status"] = "busy"
 
         def tmux(cmd, **kw):
             if cmd[1] == "load-buffer":
-                pasted.append(kw["input"])
+                self.pasted.append(kw["input"])
             return mock.Mock(stdout="")
+        for p in (mock.patch.object(wm, "MAIL_FILE", self.dir / "mail.json"),
+                  mock.patch.object(wm, "_mail_lock", None),
+                  mock.patch.dict(wm._mail_times, clear=True),
+                  mock.patch.dict(wm._agent_status, device="mini", out=None),
+                  mock.patch.object(wm, "get_tmux_sessions",
+                                    side_effect=lambda: [dict(r) for r in self.rows.values()]),
+                  mock.patch.object(wm, "_send_keys", side_effect=send_keys),
+                  mock.patch.object(wm, "leave_copy_mode"),
+                  mock.patch.object(wm, "_someone_typing", side_effect=lambda n: self.typing),
+                  mock.patch.object(wm.subprocess, "run", side_effect=tmux),
+                  mock.patch.object(wm.asyncio, "sleep", mock.AsyncMock())):
+            p.start()
+            self.addCleanup(p.stop)
 
-        def sessions():
-            return [dict(session, claude_status=after) if ("Enter",) in keys else session]
-        with mock.patch.object(wm, "get_tmux_sessions", side_effect=sessions), \
-                mock.patch.object(wm, "_send_keys", side_effect=lambda *a: keys.append(a[1:])), \
-                mock.patch.object(wm, "leave_copy_mode"), \
-                mock.patch.object(wm.subprocess, "run", side_effect=tmux), \
-                mock.patch.object(wm.asyncio, "sleep", mock.AsyncMock()):
-            return run(wm.deliver_message("s", text, "air/x")), keys, pasted
+    def on_loop(self, coro):
+        wm._mail_lock = None        # each run() here is a new event loop
+        return run(coro)
+
+    def send(self, text="hi", sender="air/x", **kw):
+        return self.on_loop(wm.deliver_message("s", text, sender, **kw))
+
+    def step(self, reply=None):
+        """One pass of the mail loop -> what was sent to other sessions."""
+        with mock.patch.object(wm, "_post_message", mock.AsyncMock(
+                return_value=reply or {"ok": True})) as post:
+            self.on_loop(wm._mail_step())
+        return [(c[0][0], c[0][1], c[0][2]) for c in post.call_args_list]
+
+    def status(self, value):
+        self.rows["s"]["claude_status"] = value
 
     def test_links(self):
         for raw, want in (
@@ -362,34 +389,131 @@ class TestSendMessage(HubCase):
                 ("-t", ("", "", "")), ("a/b/c", ("", "", "")), ("", ("", "", ""))):
             self.assertEqual(wm.parse_session_link(raw), want, raw)
 
-    def test_typed_only_at_the_prompt(self):
+    def test_typed_only_at_the_prompt_and_waits_otherwise(self):
         for status in ("idle", "shell", ""):
-            res, keys, pasted = self.deliver(dict(self.IDLE, claude_status=status))
-            self.assertEqual(res, {"ok": True, "started": True})
-            self.assertEqual(keys[-1], ("Enter",))
-        for s in (dict(self.IDLE, claude_status="busy"), dict(self.IDLE, claude_status="waiting"),
-                  dict(self.IDLE, claude_pid=None), dict(self.IDLE, name="other")):
-            res, keys, pasted = self.deliver(s)
-            self.assertFalse(res["ok"])
-            self.assertEqual((keys, pasted), ([], []))
+            self.status(status)
+            self.assertEqual(self.send(), {"ok": True, "started": True})
+            self.assertEqual(self.keys[-1], ("Enter",))
+        self.keys.clear()
+        for status in ("busy", "waiting"):
+            self.status(status)
+            self.assertTrue(self.send()["queued"])
+            self.step()
+        self.status("idle")
+        self.typing = True
+        self.step()
+        self.assertEqual(self.keys, [])
+
+    def test_refused_when_there_is_no_claude(self):
+        self.rows["s"]["claude_pid"] = None
+        self.assertFalse(self.send()["ok"])
+        self.rows.clear()
+        self.assertFalse(self.send()["ok"])
+        self.assertEqual(self.keys, [])
+
+    def test_queue_keeps_order_and_types_once(self):
+        self.status("busy")
+        self.send("one")
+        self.send("two")
+        self.status("idle")
+        self.assertEqual(self.send("three")["why"], "other messages are waiting")
+        self.assertEqual(wm.MAIL_FILE.stat().st_mode & 0o777, 0o600)
+        for n in (1, 2, 3, 3):
+            self.status("idle")
+            self.step()
+            self.assertEqual(len(self.pasted), n)
+        self.assertEqual([p.split()[-1] for p in self.pasted], ["one", "two", "three"])
+
+    def test_a_message_that_waited_too_long_is_reported(self):
+        self.status("busy")
+        self.send()
+        with mock.patch.object(wm, "MAIL_KEEP", -1):
+            (to, frm, said), = self.step()
+        self.assertEqual((to, frm), ("air/x", "mini/s"))
+        self.assertIn("never delivered", said)
+        self.assertEqual(self.pasted, [])
+
+    def test_notify_when_done(self):
+        self.send(notify=True)
+        self.assertEqual(self.step(), [])
+        self.status("waiting")
+        self.assertIn("ask the user", self.step()[0][2])
+        self.assertEqual(self.step(), [], "asked twice")
+        self.status("idle")
+        self.assertIn("finished", self.step()[0][2])
+        self.assertEqual(self.step(), [])
+
+    def test_a_reply_replaces_the_notice(self):
+        self.send(notify=True)
+        r = self.req("POST", "/api/send", peer="127.0.0.1")
+        r.json = mock.AsyncMock(return_value={"to": "air/x", "from": "s", "text": "done"})
+        with mock.patch.object(wm, "_post_message", mock.AsyncMock(return_value={"ok": True})):
+            self.on_loop(wm.api_send(r))
+        self.status("idle")
+        self.assertEqual(self.step(), [])
+
+    def test_a_notice_waits_for_a_sleeping_machine(self):
+        self.send(notify=True)
+        self.status("idle")
+        self.assertEqual(len(self.step({"ok": False, "error": "that device is offline"})), 1)
+        self.assertEqual(self.step(), [], "tried again at once")
+        later = time.time() + 61
+        with mock.patch.object(wm.time, "time", return_value=later):
+            self.assertEqual(len(self.step()), 1)
+            self.assertEqual(self.step(), [])
+
+    def test_a_notice_is_given_up_after_the_limit(self):
+        self.send(notify=True)
+        self.status("idle")
+        offline = {"ok": False, "error": "that device is offline"}
+        self.step(offline)
+        with mock.patch.object(wm.time, "time", return_value=time.time() + wm.MAIL_KEEP + 61), \
+                mock.patch("sys.stderr"):
+            self.assertEqual(len(self.step(offline)), 1)
+        self.assertEqual(wm._mail()["out"], [])
+
+    def test_two_claudes_cannot_go_on_for_ever(self):
+        for _ in range(wm.MAIL_PER_HOUR):
+            self.status("idle")
+            self.assertTrue(self.send()["ok"])
+        self.assertIn("limit", self.send()["error"])
+        self.assertTrue(self.send(sender="air/other")["ok"])
+
+    def test_not_to_itself(self):
+        self.assertFalse(self.send(sender="mini/s")["ok"])
 
     def test_text_cannot_leave_the_paste(self):
-        _, _, (typed,) = self.deliver(self.IDLE, "a\x1b[201~\r!rm\x03\x9b\n\tb")
+        self.send("a\x1b[201~\r!rm\x03\x9b\n\tb")
+        typed, = self.pasted
         self.assertTrue(typed.startswith("[webmux] Message from the Claude session air/x,"))
+        self.assertIn("webmux send air/x <file>", typed)
         self.assertTrue(typed.endswith("a[201~\n!rm\n\tb"), repr(typed))
+        self.status("idle")
+        self.send("done", notice=True)
+        self.assertNotIn("webmux send", self.pasted[-1])
 
     def test_not_started_is_not_reported_as_started(self):
-        self.assertEqual(self.deliver(self.IDLE, after="idle")[0], {"ok": True, "started": False})
+        self.starts = False
+        self.assertEqual(self.send(), {"ok": True, "started": False})
 
     def test_empty_and_too_long(self):
         for text in ("", " \n", "\x1b", "x" * (wm.SEND_MAX + 1)):
-            self.assertFalse(self.deliver(self.IDLE, text)[0]["ok"])
+            self.assertFalse(self.send(text)["ok"])
 
     def test_receiving_can_be_turned_off(self):
-        with mock.patch.object(wm, "RECEIVE", False), \
-                mock.patch.object(wm, "deliver_message") as deliver:
+        with mock.patch.object(wm, "RECEIVE", False):
             self.assertFalse(run(wm._op_send(None, None, "", {"session": "s", "text": "x"}))["ok"])
-            deliver.assert_not_called()
+        self.assertEqual(self.keys, [])
+
+    def test_the_list_has_states_but_no_content(self):
+        did, _ = hub.add_device("Air")
+        hub._device(did).state = {"sessions": [{
+            "name": "p", "project": "github.com/L/p", "status": "active", "claude_name": "t",
+            "claude_status": "idle", "branch": "main", "conv_id": "secret"}]}
+        got = json.loads(run(hub.hub_agent_sessions(self.req("GET", "/agent/sessions"))).body)
+        self.assertEqual(got["sessions"], [{
+            "name": "air/p", "title": "t", "online": False, "claude": True, "status": "idle",
+            "project": "github.com/L/p", "branch": "main"}])
 
     def relay(self, body, reply):
         did, _ = hub.add_device("Air")
@@ -412,17 +536,45 @@ class TestSendMessage(HubCase):
         self.assertFalse(res["ok"])
         ask.assert_not_called()
 
+    def test_a_machine_that_falls_asleep_is_reported_once(self):
+        for answered, awake, want in ((False, False, 1), (True, False, 0), (False, True, 0)):
+            hub._devices.clear()
+            hub._awaited.clear()
+            wm._write_private_json(hub.DEVICES_FILE, {})
+            for name in ("Air", "Mini"):
+                hub._device(hub.add_device(name)[0]).ask = mock.AsyncMock(return_value={"ok": True})
+
+            def post(me, body):
+                r = self.req("POST", "/agent/send")
+                r["device"] = me
+                r.json = mock.AsyncMock(return_value=body)
+                run(hub.hub_agent_send(r))
+            post("mini", {"to": "air/s", "from": "m", "text": "t", "notify": True})
+            if answered:
+                post("air", {"to": "mini/m", "from": "s", "text": "done"})
+            hub._device("air").ws = mock.Mock(closed=False) if awake else None
+            told = hub._device("mini").ask
+            told.reset_mock()
+            run(hub._tell_offline(hub._device("air")))
+            run(hub._tell_offline(hub._device("air")))
+            self.assertEqual(told.call_count, want)
+            if want:
+                self.assertEqual((told.call_args[1]["session"], told.call_args[1]["sender"]),
+                                 ("m", "air/s"))
+                self.assertTrue(told.call_args[1]["notice"])
+
     def test_our_token_goes_only_to_our_hub(self):
         wm._write_private_json(wm.HUB_FILE, {"url": "https://h.example:9487"})
         out = mock.Mock(closed=False)
         r = self.req("POST", "/api/send", peer="127.0.0.1")
         r.json = mock.AsyncMock(return_value={"to": "https://evil.example:9487/#air%2Fs", "text": "x"})
         with mock.patch.dict(wm._agent_status, out=out, device="mini"):
-            self.assertFalse(json.loads(run(wm.api_send(r)).body)["ok"])
-        out.post.assert_not_called()
+            self.assertFalse(json.loads(self.on_loop(wm.api_send(r)).body)["ok"])
+        out.request.assert_not_called()
 
     def test_send_is_refused_to_a_remote_page(self):
         self.assertIn("/api/send", wm._LOCAL_ONLY_PATHS)
+        self.assertIn("/api/peers", wm._LOCAL_ONLY_PATHS)
 
 
 class TestCloseSession(unittest.TestCase):

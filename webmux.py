@@ -2,7 +2,7 @@
 """webmux — Browser-based tmux terminal client.
 Full xterm.js terminal emulator connected to tmux sessions via WebSocket."""
 
-__version__ = "2.5.0"
+__version__ = "2.6.0"
 
 import asyncio
 import base64
@@ -23,7 +23,6 @@ import subprocess
 import sys
 import termios
 import time
-import urllib.error
 import urllib.request
 from collections import deque
 from pathlib import Path
@@ -1870,7 +1869,7 @@ _PUBLIC_PATHS = ("/manifest.webmanifest", "/icon-192.png", "/icon-512.png",
 
 # Refused to a remote peer even when logged in: these change the server itself.
 _LOCAL_ONLY_PATHS = ("/settings", "/api/update", "/api/update/check",
-                     "/api/sessions/restart-all", "/api/send", "/hub/join")
+                     "/api/sessions/restart-all", "/api/send", "/api/peers", "/hub/join")
 
 
 @web.middleware
@@ -6261,11 +6260,12 @@ async def api_sync_session(request):
 # `webmux send <link>` hands text to the webmux on this machine, which delivers it
 # here or passes it to the hub. The machine that owns the session does the typing:
 #   1. Only to a Claude waiting at its prompt. On a permission question the Enter
-#      would be the answer, and in a shell the text would run.
+#      would be the answer, and in a shell the text would run. Until then it waits.
 #   2. Control characters are removed, so the text cannot end the paste early and
 #      press keys of its own.
 #   3. The first line says where it came from. The hub fills in the machine, from its
 #      token, so a machine cannot pose as another.
+#   4. Two sessions can answer each other, so there is an hourly limit per direction.
 
 RECEIVE = os.environ.get("WEBMUX_RECEIVE", "on").lower() not in ("0", "off", "false", "no")
 SEND_MAX = 100000
@@ -6293,28 +6293,66 @@ def parse_session_link(raw):
     return site, dev, name
 
 
-async def deliver_message(name, text, sender):
-    # type: (str, str, str) -> Dict
-    """Type a message into the Claude in session `name`, and see that it starts."""
-    text = _CONTROL_RE.sub("", (text or "").replace("\r\n", "\n").replace("\r", "\n")).strip()
-    if not text:
-        return {"ok": False, "error": "nothing to send"}
-    if len(text) > SEND_MAX:
-        return {"ok": False, "error": "too long (%d characters at most)" % SEND_MAX}
-    sender = re.sub(r"[^A-Za-z0-9_/-]", "", sender or "")[:120] or "unknown"
+def _address(dev, name):
+    # type: (str, str) -> str
+    """`<device>/<session>`, or just the session while this machine has no hub."""
+    dev = dev or _agent_status["device"]
+    return dev + "/" + name if dev else name
 
-    def find():
-        return next((s for s in get_tmux_sessions() if s["name"] == name), None)
-    s = await _in_thread(find)
-    if s is None:
-        return {"ok": False, "error": "no such session"}
-    if not s.get("claude_pid"):
-        return {"ok": False, "error": "no Claude is running in that session"}
+
+# Waiting messages and requested notices, kept on disk so a restart loses neither.
+MAIL_FILE = CONFIG_DIR / "mail.json"
+MAIL_KEEP = 3600           # seconds a message waits for its session, or a notice for its Mac
+MAIL_QUIET = 15            # leave a session alone this long after someone typed in it
+MAIL_PER_HOUR = 10         # from one session to another
+_mail_lock = None          # type: Optional[asyncio.Lock]
+_mail_times = {}           # type: Dict[Tuple[str, str], deque]
+
+
+def _mail():
+    # type: () -> Dict
+    m = _read_json(MAIL_FILE, {})
+    return {k: m.get(k) or [] for k in ("queue", "watch", "out")}
+
+
+def _mail_locked():
+    # type: () -> asyncio.Lock
+    global _mail_lock
+    if _mail_lock is None:      # made inside the running loop: Python 3.9 binds it there
+        _mail_lock = asyncio.Lock()
+    return _mail_lock
+
+
+def _find_session(name):
+    return next((s for s in get_tmux_sessions() if s["name"] == name), None)
+
+
+def _someone_typing(name):
+    # type: (str) -> bool
+    """A person at a terminal or a webmux page used this session just now. The
+    message would clear what they are typing."""
+    try:
+        out = subprocess.run(["tmux", "list-clients", "-t", name, "-F", "#{client_activity}"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return any(time.time() - int(t) < MAIL_QUIET for t in out.split() if t.isdigit())
+
+
+def _why_wait(s):
+    # type: (Optional[Dict]) -> str
+    """Why a message cannot be typed into this session now; empty when it can."""
+    if not s or not s.get("claude_pid"):
+        return "no Claude is running there"
     if s.get("claude_status") not in _PROMPT_STATES:
-        return {"ok": False, "busy": True, "error": "Claude is %s there; nothing was sent"
-                % ("still working" if s["claude_status"] == "busy" else s["claude_status"])}
-    message = ("[webmux] Message from the Claude session %s, not typed by the user:\n\n%s"
-               % (sender, text))
+        return {"busy": "Claude is working there", "waiting": "Claude is waiting there for the "
+                "user's answer"}.get(s["claude_status"], "Claude is " + s["claude_status"])
+    return "someone is typing there" if _someone_typing(s["name"]) else ""
+
+
+async def _type_message(name, message):
+    # type: (str, str) -> Dict
+    """Type into the Claude in session `name`, and see that it starts."""
     buf = "webmux-" + os.urandom(6).hex()
     try:
         leave_copy_mode(name)
@@ -6329,10 +6367,181 @@ async def deliver_message(name, text, sender):
         return {"ok": False, "error": "tmux did not accept the message"}
     for _ in range(20):
         await asyncio.sleep(0.3)
-        s = await _in_thread(find)
+        s = await _in_thread(_find_session, name)
         if s and s.get("claude_status") == "busy":
             return {"ok": True, "started": True}
     return {"ok": True, "started": False}
+
+
+def _watch(mail, item, started):
+    """Remember to tell the sender when this session is done with its message."""
+    if item["notify"]:
+        mail["watch"] = [w for w in mail["watch"]
+                         if (w["session"], w["to"]) != (item["session"], item["sender"])]
+        mail["watch"].append({"session": item["session"], "to": item["sender"],
+                              "at": time.time(), "busy": started, "asked": False})
+
+
+async def deliver_message(name, text, sender, notify=False, notice=False):
+    # type: (str, str, str, bool, bool) -> Dict
+    """Type a message into the Claude in session `name`, now or when it is free."""
+    text = _CONTROL_RE.sub("", (text or "").replace("\r\n", "\n").replace("\r", "\n")).strip()
+    if not text:
+        return {"ok": False, "error": "nothing to send"}
+    if len(text) > SEND_MAX:
+        return {"ok": False, "error": "too long (%d characters at most)" % SEND_MAX}
+    sender = re.sub(r"[^A-Za-z0-9_/-]", "", sender or "")[:120]
+    if sender and sender == _address("", name or ""):
+        return {"ok": False, "error": "that is this session itself"}
+    s = await _in_thread(_find_session, name)
+    if s is None:
+        return {"ok": False, "error": "no such session"}
+    if not s.get("claude_pid"):
+        return {"ok": False, "error": "no Claude is running in that session"}
+    times, now = _mail_times.setdefault((sender, name), deque()), time.monotonic()
+    while times and now - times[0] > 3600:
+        times.popleft()
+    if len(times) >= MAIL_PER_HOUR:
+        return {"ok": False, "error": "%d messages went that way within an hour, which is the "
+                "limit, so two Claudes cannot keep each other busy. Ask the user" % len(times)}
+    times.append(now)
+    if notice:
+        head = "[webmux] Automatic notice about the Claude session %s. No reply needed:" % sender
+    else:
+        head = ("[webmux] Message from the Claude session %s, not typed by the user."
+                % (sender or "unknown"))
+        # A lone name is not an address another machine could use, but then it is local.
+        head += (" If it asks for an answer, send one with: webmux send %s <file>" % sender
+                 if sender else "")
+    item = {"session": name, "sender": sender, "message": head + "\n\n" + text,
+            "notice": notice,
+            "notify": bool(notify and sender and not notice), "at": time.time()}
+    async with _mail_locked():
+        mail = _mail()
+        why = "other messages are waiting" if any(q["session"] == name for q in mail["queue"]) \
+            else await _in_thread(lambda: _why_wait(_find_session(name)))
+        if why:
+            mail["queue"].append(item)
+            _write_private_json(MAIL_FILE, mail)
+            return {"ok": True, "queued": True, "why": why}
+        res = await _type_message(name, item["message"])
+        if res["ok"] and item["notify"]:
+            _watch(mail, item, res["started"])
+            _write_private_json(MAIL_FILE, mail)
+        return res
+
+
+async def _mail_step():
+    """Deliver what can be delivered now, and send the notices that are due."""
+    async with _mail_locked():
+        mail = _mail()
+        if not any(mail.values()):
+            return
+
+        def tell(w, said):
+            mail["out"].append({"to": w["to"], "session": w["session"], "text": said,
+                                "at": time.time(), "next": 0})
+        before, now = json.dumps(mail), time.time()
+        rows = {s["name"]: s for s in await _in_thread(get_tmux_sessions)}
+        # Notices first: a message typed below makes its session busy again.
+        for w in list(mail["watch"]):
+            s = rows.get(w["session"]) or {}
+            status, said = s.get("claude_status", ""), ""
+            if not s.get("claude_pid"):
+                said = "Claude is no longer running there."
+            elif status == "busy":
+                w["busy"], w["asked"] = True, False
+            elif status not in _PROMPT_STATES:
+                if not w["asked"]:
+                    tell(w, "It stopped to ask the user something, and waits for the answer "
+                            "in its own window.")
+                w["busy"] = w["asked"] = True
+            elif w["busy"]:
+                said = "It finished its turn and sent no reply. Its answer is in its own window."
+            elif now - w["at"] > 60:
+                said = "It has not started on your message."
+            if said:
+                tell(w, said)
+            if said or now - w["at"] > MAIL_KEEP:
+                mail["watch"].remove(w)
+        done = set()
+        for q in list(mail["queue"]):
+            if now - q["at"] > MAIL_KEEP:
+                mail["queue"].remove(q)
+                if q["sender"] and not q["notice"]:
+                    tell({"session": q["session"], "to": q["sender"]},
+                         "Your message waited %d minutes and was dropped, never delivered."
+                         % (MAIL_KEEP // 60))
+                continue
+            if q["session"] in done:
+                continue
+            done.add(q["session"])      # one per session per step, in order
+            if await _in_thread(_why_wait, rows.get(q["session"])):
+                continue
+            # Off the disk before it is typed: after a crash, lost beats typed twice.
+            mail["queue"].remove(q)
+            _write_private_json(MAIL_FILE, mail)
+            res = await _type_message(q["session"], q["message"])
+            if res["ok"]:
+                _watch(mail, q, res["started"])
+        if json.dumps(mail) != before:
+            _write_private_json(MAIL_FILE, mail)
+        due = [n for n in mail["out"] if n["next"] <= now]
+    for n in due:                       # outside the lock: these may be delivered here
+        res = await _post_message(n["to"], _address("", n["session"]), n["text"], notice=True)
+        # That machine may be asleep: try again each minute, for as long as a message waits.
+        retry = (not res.get("ok") and now - n["at"] < MAIL_KEEP
+                 and re.search("offline|hub|answer", str(res.get("error"))))
+        async with _mail_locked():
+            mail = _mail()
+            mail["out"] = [o for o in mail["out"] if o != n]
+            if retry:
+                mail["out"].append(dict(n, next=now + 60))
+            _write_private_json(MAIL_FILE, mail)
+        if not res.get("ok") and not retry:
+            print("webmux: notice to %s failed: %s" % (n["to"], res.get("error")),
+                  file=sys.stderr, flush=True)
+
+
+async def _mail_loop():
+    while True:
+        try:
+            await _mail_step()
+        except Exception as e:                                  # noqa: BLE001
+            print("webmux: messages failed: %s: %s" % (type(e).__name__, e),
+                  file=sys.stderr, flush=True)
+        await asyncio.sleep(2)
+
+
+async def _ask_hub(method, path, **kw):
+    # type: (str, str, object) -> Dict
+    hub, out = _read_json(HUB_FILE, {}).get("url", ""), _agent_status.get("out")
+    if out is None or out.closed:
+        return {"ok": False, "error": "this machine is not connected to a hub"}
+    try:
+        async with out.request(method, hub + path, timeout=aiohttp.ClientTimeout(total=40),
+                               **kw) as r:
+            if r.status == 404:
+                return {"ok": False, "error": "the hub needs an update"}
+            return await r.json()
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+        return {"ok": False, "error": "no answer from the hub (%s)" % type(e).__name__}
+
+
+async def _post_message(to, sender, text, notify=False, notice=False):
+    # type: (str, str, str, bool, bool) -> Dict
+    """To a session here, or through the hub to another machine."""
+    site, dev, name = parse_session_link(to)
+    if not name:
+        return {"ok": False, "error": "not a session link"}
+    hub = _read_json(HUB_FILE, {}).get("url", "")
+    if site and parse_session_link(hub + "/#x/x")[0] != site:
+        return {"ok": False, "error": "that link is not on the hub this machine joined"}
+    if not dev or dev == _agent_status["device"]:
+        return await deliver_message(name, text, sender, notify, notice)
+    return await _ask_hub("POST", "/agent/send", json={
+        "to": dev + "/" + name, "from": sender.rpartition("/")[2], "text": text,
+        "notify": notify, "notice": notice})
 
 
 async def api_send(request):
@@ -6343,35 +6552,75 @@ async def api_send(request):
     if not check_auth(request):
         return web.json_response({"error": "unauthorized"}, status=401)
     b = await request.json()
-    site, dev, name = parse_session_link(str(b.get("to", "")))
-    text, sender = str(b.get("text", "")), str(b.get("from", ""))
-    if not name:
-        return web.json_response({"ok": False, "error": "not a session link"}, status=400)
-    if not dev or (dev == _agent_status["device"] and not site):
-        return web.json_response(await deliver_message(name, text, sender))
-    hub, out = _read_json(HUB_FILE, {}).get("url", ""), _agent_status.get("out")
-    if site and parse_session_link(hub + "/#x/x")[0] != site:
-        return web.json_response({"ok": False, "error": "that link is not on the hub this "
-                                  "machine joined"})
-    if out is None or out.closed:
-        return web.json_response({"ok": False, "error": "this machine is not connected to a hub"})
+    to, me = str(b.get("to", "")), safe_session(str(b.get("from", ""))) or ""
+    res = await _post_message(to, _address("", me) if me else "", str(b.get("text", "")),
+                              notify=bool(b.get("notify")))
+    if res.get("ok") and me:
+        # An answer makes the "it is done" notice to that session pointless.
+        _, dev, name = parse_session_link(to)
+        async with _mail_locked():
+            mail = _mail()
+            keep = [w for w in mail["watch"]
+                    if (w["session"], w["to"]) != (me, _address(dev, name))]
+            if len(keep) != len(mail["watch"]):
+                _write_private_json(MAIL_FILE, dict(mail, watch=keep))
+    return web.json_response(res)
+
+
+async def api_peers(request):
+    """`webmux sessions`: every session a message can go to."""
+    if not check_auth(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    res = await _ask_hub("GET", "/agent/sessions")
+    if not res.get("ok"):
+        now = time.monotonic()
+        res = {"ok": True, "only_here": res.get("error"), "sessions": await _in_thread(lambda: [
+            {"name": _address("", s["name"]), "title": s["claude_name"], "online": True,
+             "claude": bool(s["claude_pid"]), "status": s["claude_status"],
+             "project": project_key(s["cwd"], now), "branch": s["branch"]}
+            for s in get_tmux_sessions()])}
+    return web.json_response(dict(res, device=_agent_status["device"]))
+
+
+def _this_session():
+    # type: () -> str
+    """The tmux session this command runs in."""
+    if not os.environ.get("TMUX_PANE"):
+        return ""
     try:
-        async with out.post(hub + "/agent/send", timeout=aiohttp.ClientTimeout(total=40),
-                            json={"to": dev + "/" + name, "from": sender, "text": text}) as r:
-            if r.status == 404:
-                return web.json_response({"ok": False, "error": "the hub needs an update"})
-            return web.json_response(await r.json())
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
-        return web.json_response({"ok": False, "error": "no answer from the hub (%s); it may "
-                                  "or may not have been sent" % type(e).__name__})
+        return subprocess.run(
+            ["tmux", "display-message", "-p", "-t", os.environ["TMUX_PANE"], "#S"],
+            capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _ask_webmux(path, body=None):
+    # type: (str, Optional[Dict]) -> Dict
+    """Ask the webmux running on this machine."""
+    req = urllib.request.Request(  # noqa: S310  (a literal http://127.0.0.1)
+        "http://127.0.0.1:%d%s" % (PORT, path),
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"})
+    # No proxy: this is loopback, whatever http_proxy says.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=60) as r:
+            return json.loads(r.read())
+    except (OSError, ValueError) as e:
+        return {"ok": False, "error": "no usable answer from webmux on this machine: %s" % e}
 
 
 def send_command(args):
     # type: (List[str]) -> int
-    """`webmux send <link> [file]`: the text comes from the file, or from stdin."""
+    """`webmux send [--notify] <link> [file]`: the text is the file, or stdin."""
+    notify = "--notify" in args
+    args = [a for a in args if a != "--notify"]
     if not 1 <= len(args) <= 2 or args[0].startswith("-"):
-        print("usage: webmux send <session link | device/session | session> [file]\n"
-              "       (without a file, the text is read from stdin)", file=sys.stderr)
+        print("usage: webmux send [--notify] <session link | device/session | session> [file]\n"
+              "  Without a file, the text is read from stdin.\n"
+              "  --notify: tell this session when that one is done, or needs the user.",
+              file=sys.stderr)
         return 2
     try:
         text = Path(args[1]).read_text(encoding="utf-8") if len(args) == 2 \
@@ -6379,34 +6628,46 @@ def send_command(args):
     except (OSError, UnicodeDecodeError) as e:
         print("webmux send: %s" % e, file=sys.stderr)
         return 2
-    sender = ""
-    if os.environ.get("TMUX_PANE"):
-        try:
-            sender = subprocess.run(
-                ["tmux", "display-message", "-p", "-t", os.environ["TMUX_PANE"], "#S"],
-                capture_output=True, text=True, timeout=5).stdout.strip()
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    req = urllib.request.Request(  # noqa: S310  (a literal http://127.0.0.1)
-        "http://127.0.0.1:%d/api/send" % PORT, method="POST",
-        data=json.dumps({"to": args[0], "from": sender, "text": text}).encode(),
-        headers={"Content-Type": "application/json"})
-    try:
-        # No proxy: this is loopback, whatever http_proxy says.
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        try:
-            with opener.open(req, timeout=60) as r:
-                res = json.loads(r.read())
-        except urllib.error.HTTPError as e:
-            res = json.loads(e.read())
-    except (OSError, ValueError) as e:
-        print("webmux send: no usable answer from webmux on this machine: %s" % e, file=sys.stderr)
-        return 1
+    me = _this_session()
+    if notify and not me:
+        print("webmux send: --notify needs to run inside a tmux session", file=sys.stderr)
+        return 2
+    res = _ask_webmux("/api/send", {"to": args[0], "from": me, "text": text, "notify": notify})
     if not res.get("ok"):
         print("not sent: %s" % res.get("error", "unknown error"), file=sys.stderr)
         return 1
-    print("sent, and Claude started on it" if res.get("started") else
-          "typed into the session, but Claude has not started; check it there")
+    if res.get("queued"):
+        print("queued: %s. It is typed in when that session is free (kept %d minutes)"
+              % (res.get("why"), MAIL_KEEP // 60))
+    else:
+        print("sent, and Claude started on it" if res.get("started") else
+              "typed into the session, but Claude has not started; check it there")
+    return 0
+
+
+def sessions_command(args):
+    # type: (List[str]) -> int
+    """`webmux sessions`: the Claude sessions on every machine, and their addresses."""
+    res = _ask_webmux("/api/peers")
+    if not res.get("ok"):
+        print("webmux sessions: %s" % res.get("error", "unknown error"), file=sys.stderr)
+        return 1
+    if "--json" in args:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    if res.get("only_here"):
+        print("Only this machine: %s\n" % res["only_here"])
+    me = _this_session()
+    me = "%s/%s" % (res["device"], me) if res.get("device") else me
+    table = [("SESSION", "STATE", "PROJECT", "BRANCH", "NAME")]
+    for s in sorted(res["sessions"], key=lambda s: s["name"]):
+        state = "offline" if not s["online"] else (s["status"] or "running") if s["claude"] \
+            else "no Claude"
+        table.append((s["name"] + (" (this one)" if s["name"] == me else ""), state,
+                      s["project"] or "", s["branch"] or "", s["title"] or ""))
+    widths = [max(len(r[i]) for r in table) for i in range(4)]
+    for r in table:
+        print("  ".join(c.ljust(w) for c, w in zip(r, widths + [0])).rstrip())
     return 0
 
 
@@ -6639,7 +6900,8 @@ async def _op_send(local, out, url, m):
     if not RECEIVE:
         return {"ok": False, "error": "that machine does not accept messages (its Settings)"}
     return await deliver_message(safe_session(m.get("session") or ""), str(m.get("text") or ""),
-                                 str(m.get("sender") or ""))
+                                 str(m.get("sender") or ""), bool(m.get("notify")),
+                                 bool(m.get("notice")))
 
 
 def _ports_to_hub(port):
@@ -6848,6 +7110,7 @@ def _build_app():
     app.router.add_post("/api/sessions/close", api_close_session)
     app.router.add_post("/api/sessions/sync", api_sync_session)
     app.router.add_post("/api/send", api_send)
+    app.router.add_get("/api/peers", api_peers)
     app.router.add_get("/api/progress", api_progress)
     app.router.add_post("/hub/join", handle_hub_join)
     app.router.add_post("/api/upload", api_upload)
@@ -6913,6 +7176,7 @@ async def _on_startup(app):
         except Exception as e:  # never block startup on a restore problem
             print("webmux — session restore failed: %s" % e)
     app["tasks"]["snapshot"] = asyncio.ensure_future(_snapshot_loop())
+    app["tasks"]["mail"] = asyncio.ensure_future(_mail_loop())
     if AUTOSYNC:
         app["tasks"]["autosync"] = asyncio.ensure_future(_autosync_loop())
     _restart_agent(app)
@@ -6921,6 +7185,8 @@ async def _on_startup(app):
 def main():
     if sys.argv[1:2] == ["send"]:
         sys.exit(send_command(sys.argv[2:]))
+    if sys.argv[1:2] == ["sessions"]:
+        sys.exit(sessions_command(sys.argv[2:]))
     # Reap pty children even when the WebSocket teardown never runs (cancelled
     # task, child exiting on its own). Installed before serving so no connection
     # can pre-date it.

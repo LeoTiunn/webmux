@@ -141,17 +141,25 @@ machine's `localhost:3033/settings` under **Hub**.
 fast-forwards clean ones, and pushes commits already made. It never commits, merges,
 stashes or forces.
 
-**Message another session:** a Claude session can hand work to one on any joined machine.
-The text arrives as a prompt, headed by where it came from:
+**Sessions that work together:** a Claude session can hand work to one on any joined
+machine and get an answer back. The text arrives as a prompt, headed by who sent it and how
+to reply:
 
 ```bash
-webmux send 'https://hub.example.com:9487/#air-13%2Fwebmux' notes.md   # the session's address
-echo "tests pass, please release" | webmux send air-13/webmux
+webmux sessions                                      # every session, its state and address
+webmux send --notify air-13/webmux request.md        # or paste the session's web address
+echo "tests pass" | webmux send mac-mini/webmux
 ```
 
-It is sent only to a Claude waiting at its prompt; a busy one, a permission question or a
-plain shell is refused. Both machines and the hub need 2.5.0. To refuse messages from other
-machines, turn off **Settings → Messages**.
+- It is typed only at an idle Claude prompt. While Claude works, waits for your answer, or
+  you are typing there, the message is queued on that machine for up to an hour.
+- `--notify` tells the sender when the other session finishes without replying, stops to ask
+  you something, or its machine goes offline.
+- A machine that is offline is reported at once; nothing is kept for it.
+- At most 10 messages an hour from one session to another, so two of them cannot keep each
+  other busy.
+- Only text travels. Push code first. Both machines and the hub need 2.6.0. To refuse
+  messages from other machines, turn off **Settings → Messages**.
 
 **Clients:** a native client signs in with `POST /login` (`username`, `password`, `code`)
 and keeps the `webmux_session` cookie. Session names are `<device>/<name>`.

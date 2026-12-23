@@ -121,6 +121,10 @@ class _Device:
 _devices = {}        # type: Dict[str, _Device]
 _conv_device = {}    # type: Dict[str, str]   # conversation id -> device id
 _here_cache = {}     # type: Dict[Tuple[str, int], Tuple[float, Dict]]  # browser -> replies
+# Who waits for whom: (device, session) working -> {(device, session) asking: since}.
+_awaited = {}        # type: Dict[Tuple[str, str], Dict[Tuple[str, str], float]]
+_tasks = set()       # keeps background tasks alive
+OFFLINE_GRACE = 60   # a network change or a webmux restart is back well before this
 _dialbacks = {}      # type: Dict[str, Tuple[str, asyncio.Future]]  # one-time id -> waiter
 
 
@@ -211,6 +215,9 @@ async def hub_agent_ws(request):
             for fut in dev.replies.values():
                 if not fut.done():
                     fut.set_result({"ok": False, "error": "that device went offline"})
+            task = asyncio.ensure_future(_tell_offline(dev))
+            _tasks.add(task)
+            task.add_done_callback(_tasks.discard)
     return ws
 
 
@@ -280,6 +287,21 @@ async def hub_terminal_ws(request):
     return ws
 
 
+async def _tell_offline(dev):
+    """A machine that took a request went to sleep: tell the sessions that wait for it.
+    It cannot tell them itself."""
+    await asyncio.sleep(OFFLINE_GRACE)
+    if dev.online:
+        return
+    for (did, name) in [k for k in _awaited if k[0] == dev.id]:
+        for (asker, session), since in _awaited.pop((did, name)).items():
+            if time.time() - since < wm.MAIL_KEEP:
+                await _device(asker).ask(
+                    "send", timeout=30, session=session, sender="%s/%s" % (did, name), notice=True,
+                    text="Its Mac went offline (asleep?) before it answered. It can only go on "
+                         "when that Mac is awake again.")
+
+
 async def hub_agent_send(request):
     """One machine's message for a session on another. Not stored here."""
     bad = wm._reject_cross_origin(request)
@@ -290,10 +312,28 @@ async def hub_agent_send(request):
     if dev is None or not name:
         return web.json_response({"ok": False, "error": "no such device on the hub"})
     sender = "%s/%s" % (request["device"], b.get("from") or "unknown")
-    res = await dev.ask("send", timeout=30, session=name, sender=sender, text=b.get("text"))
+    res = await dev.ask("send", timeout=30, session=name, sender=sender, text=b.get("text"),
+                        notify=bool(b.get("notify")), notice=bool(b.get("notice")))
+    me, them = (request["device"], b.get("from") or ""), (dev.id, name)
+    if res.get("ok"):
+        _awaited.get(me, {}).pop(them, None)        # this is the answer they waited for
+        if b.get("notify"):
+            _awaited.setdefault(them, {})[me] = time.time()
     if res.get("error") == "unknown operation":
         res = {"ok": False, "error": "webmux on that machine is too old; update it to 2.5.0"}
     return web.json_response(res)
+
+
+async def hub_agent_sessions(request):
+    """Where a machine can send a message: names and states, no terminal content."""
+    out = []
+    for d in _hub_devices():
+        for s in _device(d["id"]).state.get("sessions") or []:
+            out.append({"name": d["id"] + "/" + s["name"], "title": s.get("claude_name") or "",
+                        "online": d["online"], "claude": s.get("status") == "active",
+                        "status": s.get("claude_status") or "", "project": s["project"],
+                        "branch": s.get("branch") or ""})
+    return web.json_response({"ok": True, "sessions": out})
 
 
 async def hub_agent_upload(request):
@@ -580,6 +620,7 @@ def _build_hub_app():
     app.router.add_get("/agent/terminal", hub_agent_terminal)
     app.router.add_get("/agent/upload", hub_agent_upload)
     app.router.add_post("/agent/send", hub_agent_send)
+    app.router.add_get("/agent/sessions", hub_agent_sessions)
     app.router.add_get("/ws/terminal", hub_terminal_ws)
     app.router.add_get("/api/devices", hub_devices)
     app.router.add_get("/api/sessions", hub_sessions)
