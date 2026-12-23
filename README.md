@@ -141,9 +141,8 @@ machine's `localhost:3033/settings` under **Hub**.
 fast-forwards clean ones, and pushes commits already made. It never commits, merges,
 stashes or forces.
 
-**Sessions that work together:** a Claude session can hand work to one on any joined
-machine and get an answer back. The text arrives as a prompt, headed by who sent it and how
-to reply:
+**Sessions that work together:** Claude Code sessions on one machine can message each other.
+`webmux send` does the same between machines: through the hub, into the other session's inbox.
 
 ```bash
 webmux sessions                                      # every session, its state and address
@@ -151,15 +150,16 @@ webmux send --notify air-13/webmux request.md        # or paste the session's we
 echo "tests pass" | webmux send mac-mini/webmux
 ```
 
-- It is typed in like your own input, also while Claude works. While Claude waits for your
-  answer, or you are typing there, the message is queued on that machine for up to an hour.
-- `--notify` tells the sender when the other session finishes without replying, stops to ask
+- Nothing is typed: the other terminal, and a prompt half written there, stay as they are.
+  Claude reads the message when it can, also in the middle of its work.
+- Claude Code may ask you on that machine before it reads one. To always deliver:
+  `/config` → **Messages from your other sessions** → `accept`.
+- `--notify` tells the sender when the other session finishes without answering, stops to ask
   you something, or its machine goes offline.
 - A machine that is offline is reported at once; nothing is kept for it.
-- At most 10 messages an hour from one session to another, so two of them cannot keep each
-  other busy.
-- Only text travels. Push code first. Both machines and the hub need 2.6.0. To refuse
-  messages from other machines, turn off **Settings → Messages**.
+- Only text travels. Push code first. The sessions need a Claude Code with
+  [cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging), and each
+  machine webmux 2.7.0. To refuse messages from other machines, turn off **Settings → Messages**.
 
 **Clients:** a native client signs in with `POST /login` (`username`, `password`, `code`)
 and keeps the `webmux_session` cookie. Session names are `<device>/<name>`.

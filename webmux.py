@@ -2,7 +2,7 @@
 """webmux — Browser-based tmux terminal client.
 Full xterm.js terminal emulator connected to tmux sessions via WebSocket."""
 
-__version__ = "2.6.1"
+__version__ = "2.7.0"
 
 import asyncio
 import base64
@@ -17,6 +17,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import ssl
 import struct
 import subprocess
@@ -6257,20 +6258,19 @@ async def api_sync_session(request):
 
 # --- Sending a message to a session, here or on another machine ------------------
 #
-# `webmux send <link>` hands text to the webmux on this machine, which delivers it
-# here or passes it to the hub. The machine that owns the session does the typing:
-#   1. Only to a Claude that is idle or working, which takes input like yours. On a
-#      question the Enter would be the answer, and in a shell the text would run.
-#   2. Control characters are removed, so the text cannot end the paste early and
-#      press keys of its own.
-#   3. The first line says where it came from. The hub fills in the machine, from its
-#      token, so a machine cannot pose as another.
-#   4. Two sessions can answer each other, so there is an hourly limit per direction.
+# Claude Code gives every session an inbox socket, which is how sessions on one machine
+# message each other (docs: cross-session-messaging). `webmux send <link>` reaches the
+# inbox of a session on ANY joined machine: webmux here -> hub -> webmux there -> inbox.
+#   1. Nothing is typed. The terminal and a half-written prompt stay as they are, and
+#      Claude decides when to read it, also in the middle of its work.
+#   2. Claude Code's own rules apply: it says the text is not from the user, and may ask
+#      the user first (`crossSessionInbound`). webmux claims no permissions for the sender.
+#   3. The first line says who sent it. The hub fills in the machine, from its token, so
+#      a machine cannot pose as another.
 
 RECEIVE = os.environ.get("WEBMUX_RECEIVE", "on").lower() not in ("0", "off", "false", "no")
 SEND_MAX = 100000
 _PROMPT_STATES = ("idle", "shell")   # shell: at the prompt, a background command runs
-_INPUT_STATES = _PROMPT_STATES + ("busy",)
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
@@ -6301,19 +6301,16 @@ def _address(dev, name):
     return dev + "/" + name if dev else name
 
 
-# Waiting messages and requested notices, kept on disk so a restart loses neither.
+# Requested notices, kept on disk so a restart does not lose them.
 MAIL_FILE = CONFIG_DIR / "mail.json"
-MAIL_KEEP = 3600           # seconds a message waits for its session, or a notice for its Mac
-MAIL_QUIET = 15            # leave a session alone this long after someone typed in it
-MAIL_PER_HOUR = 10         # from one session to another
+MAIL_KEEP = 3600           # seconds a notice is waited for, or waits for its Mac
 _mail_lock = None          # type: Optional[asyncio.Lock]
-_mail_times = {}           # type: Dict[Tuple[str, str], deque]
 
 
 def _mail():
     # type: () -> Dict
     m = _read_json(MAIL_FILE, {})
-    return {k: m.get(k) or [] for k in ("queue", "watch", "out")}
+    return {k: m.get(k) or [] for k in ("watch", "out")}
 
 
 def _mail_locked():
@@ -6328,74 +6325,25 @@ def _find_session(name):
     return next((s for s in get_tmux_sessions() if s["name"] == name), None)
 
 
-def _someone_typing(name):
-    # type: (str) -> bool
-    """A person at a terminal or a webmux page used this session just now. The
-    message would clear what they are typing."""
-    try:
-        out = subprocess.run(["tmux", "list-clients", "-t", name, "-F", "#{client_activity}"],
-                             capture_output=True, text=True, timeout=5).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return any(time.time() - int(t) < MAIL_QUIET for t in out.split() if t.isdigit())
-
-
-def _why_wait(s):
-    # type: (Optional[Dict]) -> str
-    """Why a message cannot be typed into this session now; empty when it can."""
-    if not s or not s.get("claude_pid"):
-        return "no Claude is running there"
-    if not s.get("claude_status"):      # e.g. at "Trust this folder?", where Enter means exit
-        return "Claude has not started up there yet"
-    if s["claude_status"] not in _INPUT_STATES:
-        return "Claude is waiting there for the user's answer" \
-            if s["claude_status"] == "waiting" else "Claude is " + s["claude_status"]
-    return "someone is typing there" if _someone_typing(s["name"]) else ""
-
-
-async def _type_message(name, message):
-    # type: (str, str) -> Dict
-    """Type into the Claude in session `name`, and see that it starts. `held`: a question
-    came up before the Enter, so it was not pressed and the message must wait."""
-    buf = "webmux-" + os.urandom(6).hex()
-    s = await _in_thread(_find_session, name) or {}
-    working = s.get("claude_status") == "busy"
-    try:
-        leave_copy_mode(name)
-        _send_keys(name, "C-u")
-        subprocess.run(["tmux", "load-buffer", "-b", buf, "-"], input=message,
-                       check=True, capture_output=True, text=True, timeout=5)
-        subprocess.run(["tmux", "paste-buffer", "-p", "-d", "-b", buf, "-t", name],
-                       check=True, capture_output=True, text=True, timeout=5)
-        await asyncio.sleep(0.7)   # an Enter on the heels of a paste is taken as part of it
-        s = await _in_thread(_find_session, name) or {}
-        if not s.get("claude_pid") or s.get("claude_status") not in _INPUT_STATES:
-            return {"ok": False, "held": True}
-        _send_keys(name, "Enter")
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        return {"ok": False, "error": "tmux did not accept the message"}
-    if working:
-        return {"ok": True, "started": True, "working": True}
-    for _ in range(20):
-        await asyncio.sleep(0.3)
-        s = await _in_thread(_find_session, name)
-        if s and s.get("claude_status") == "busy":
-            return {"ok": True, "started": True}
-    return {"ok": True, "started": False}
-
-
-def _watch(mail, item, started):
-    """Remember to tell the sender when this session is done with its message."""
-    if item["notify"]:
-        mail["watch"] = [w for w in mail["watch"]
-                         if (w["session"], w["to"]) != (item["session"], item["sender"])]
-        mail["watch"].append({"session": item["session"], "to": item["sender"],
-                              "at": time.time(), "busy": started, "asked": False, "idle": 0})
+def _post_to_inbox(path, text):
+    # type: (str, str) -> None
+    """One line of JSON, the form Claude Code documents for scripts."""
+    line = json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+        c.settimeout(5)
+        c.connect(path)
+        c.sendall(line.encode())
+        c.shutdown(socket.SHUT_WR)
+        try:                    # let it read before the connection goes away
+            c.settimeout(1)
+            c.recv(4096)
+        except OSError:
+            pass
 
 
 async def deliver_message(name, text, sender, notify=False, notice=False):
     # type: (str, str, str, bool, bool) -> Dict
-    """Type a message into the Claude in session `name`, now or when it is free."""
+    """Put a message in the inbox of the Claude in session `name`."""
     text = _CONTROL_RE.sub("", (text or "").replace("\r\n", "\n").replace("\r", "\n")).strip()
     if not text:
         return {"ok": False, "error": "nothing to send"}
@@ -6409,41 +6357,46 @@ async def deliver_message(name, text, sender, notify=False, notice=False):
         return {"ok": False, "error": "no such session"}
     if not s.get("claude_pid"):
         return {"ok": False, "error": "no Claude is running in that session"}
-    times, now = _mail_times.setdefault((sender, name), deque()), time.monotonic()
-    while times and now - times[0] > 3600:
-        times.popleft()
-    if len(times) >= MAIL_PER_HOUR:
-        return {"ok": False, "error": "%d messages went that way within an hour, which is the "
-                "limit, so two Claudes cannot keep each other busy. Ask the user" % len(times)}
-    times.append(now)
+    inbox = _read_json(SESSIONS_DIR / ("%d.json" % s["claude_pid"]), {}).get("messagingSocketPath")
+    if not inbox:
+        return {"ok": False, "error": "that Claude has no inbox: it has not started up yet, "
+                "is too old, or has messages turned off"}
     if notice:
-        head = "[webmux] Automatic notice about the Claude session %s. No reply needed:" % sender
+        head = "[webmux] Automatic notice about the session %s. No reply needed." % sender
+    elif sender:
+        head = ("[webmux] From the Claude session %s. To answer: webmux send %s <file>"
+                % (sender, sender))
     else:
-        head = ("[webmux] Message from the Claude session %s, not typed by the user."
-                % (sender or "unknown"))
-        # A lone name is not an address another machine could use, but then it is local.
-        head += (" If it asks for an answer, send one with: webmux send %s <file>" % sender
-                 if sender else "")
-    item = {"session": name, "sender": sender, "message": head + "\n\n" + text,
-            "notice": notice,
-            "notify": bool(notify and sender and not notice), "at": time.time()}
-    async with _mail_locked():
-        mail = _mail()
-        why = "other messages are waiting" if any(q["session"] == name for q in mail["queue"]) \
-            else await _in_thread(lambda: _why_wait(_find_session(name)))
-        res = {} if why else await _type_message(name, item["message"])
-        if why or res.get("held"):
-            mail["queue"].append(item)
+        head = "[webmux] From a script on this Mac."
+    working = s.get("claude_status") not in _PROMPT_STATES
+    try:
+        await _in_thread(_post_to_inbox, inbox, head + "\n\n" + text)
+    except OSError as e:
+        return {"ok": False, "error": "its inbox did not take the message (%s)" % e}
+    state = "working" if working else "unread"
+    for _ in range(0 if working else 20):
+        await asyncio.sleep(0.3)
+        s = await _in_thread(_find_session, name) or {}
+        if s.get("claude_status") == "busy":
+            state = "started"
+            break
+        if s.get("claude_status") == "waiting":
+            state = "approval"
+            break
+    if notify and sender and not notice:
+        async with _mail_locked():
+            mail = _mail()
+            mail["watch"] = [w for w in mail["watch"]
+                             if (w["session"], w["to"]) != (name, sender)]
+            mail["watch"].append({"session": name, "to": sender, "at": time.time(),
+                                  "busy": state in ("started", "working"), "idle": 0,
+                                  "asked": state == "approval"})
             _write_private_json(MAIL_FILE, mail)
-            return {"ok": True, "queued": True, "why": why or "Claude just asked the user something"}
-        if res["ok"] and item["notify"]:
-            _watch(mail, item, res["started"])
-            _write_private_json(MAIL_FILE, mail)
-        return res
+    return {"ok": True, "state": state, "started": state == "started"}
 
 
 async def _mail_step():
-    """Deliver what can be delivered now, and send the notices that are due."""
+    """Send the notices that are due."""
     async with _mail_locked():
         mail = _mail()
         if not any(mail.values()):
@@ -6454,7 +6407,6 @@ async def _mail_step():
                                 "at": time.time(), "next": 0})
         before, now = json.dumps(mail), time.time()
         rows = {s["name"]: s for s in await _in_thread(get_tmux_sessions)}
-        # Notices first: a message typed below makes its session busy again.
         for w in list(mail["watch"]):
             s = rows.get(w["session"]) or {}
             status, said = s.get("claude_status", ""), ""
@@ -6468,46 +6420,23 @@ async def _mail_step():
                             "in its own window.")
                 w["busy"] = w["asked"] = True
             elif w["busy"]:
-                # Twice in a row: between two queued prompts Claude is idle for a moment.
+                # Twice in a row: between two prompts Claude is idle for a moment.
                 w["idle"] = w.get("idle", 0) + 1
                 if w["idle"] < 2:
                     continue
                 said = "It finished its turn and sent no reply. Its answer is in its own window."
             elif now - w["at"] > 60:
-                said = "It has not started on your message."
+                said = "It has not read your message."
             if said:
                 tell(w, said)
             if said or now - w["at"] > MAIL_KEEP:
                 mail["watch"].remove(w)
-        done = set()
-        for q in list(mail["queue"]):
-            if now - q["at"] > MAIL_KEEP:
-                mail["queue"].remove(q)
-                if q["sender"] and not q["notice"]:
-                    tell({"session": q["session"], "to": q["sender"]},
-                         "Your message waited %d minutes and was dropped, never delivered."
-                         % (MAIL_KEEP // 60))
-                continue
-            if q["session"] in done:
-                continue
-            done.add(q["session"])      # one per session per step, in order
-            if await _in_thread(_why_wait, rows.get(q["session"])):
-                continue
-            # Off the disk before it is typed: after a crash, lost beats typed twice.
-            mail["queue"].remove(q)
-            _write_private_json(MAIL_FILE, mail)
-            res = await _type_message(q["session"], q["message"])
-            if res.get("held"):
-                mail["queue"].insert(0, q)
-                _write_private_json(MAIL_FILE, mail)    # it was taken off the disk above
-            elif res["ok"]:
-                _watch(mail, q, res["started"])
         if json.dumps(mail) != before:
             _write_private_json(MAIL_FILE, mail)
         due = [n for n in mail["out"] if n["next"] <= now]
     for n in due:                       # outside the lock: these may be delivered here
         res = await _post_message(n["to"], _address("", n["session"]), n["text"], notice=True)
-        # That machine may be asleep: try again each minute, for as long as a message waits.
+        # That machine may be asleep: try again each minute, up to MAIL_KEEP.
         retry = (not res.get("ok") and now - n["at"] < MAIL_KEEP
                  and re.search("offline|hub|answer", str(res.get("error"))))
         async with _mail_locked():
@@ -6654,13 +6583,11 @@ def send_command(args):
     if not res.get("ok"):
         print("not sent: %s" % res.get("error", "unknown error"), file=sys.stderr)
         return 1
-    if res.get("queued"):
-        print("queued: %s. It is typed in when that session is free (kept %d minutes)"
-              % (res.get("why"), MAIL_KEEP // 60))
-    else:
-        print("sent; Claude is working there and reads it as it goes" if res.get("working") else
-              "sent, and Claude started on it" if res.get("started") else
-              "typed into the session, but Claude has not started; check it there")
+    print({"started": "sent, and Claude started on it",
+           "working": "sent; Claude is busy there and reads it as it goes",
+           "approval": "sent, but Claude asks the user there before reading it",
+           }.get(res.get("state") or ("started" if res.get("started") else ""),
+                 "in its inbox, but Claude has not started on it; check it there"))
     return 0
 
 

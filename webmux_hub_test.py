@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -331,33 +332,28 @@ class TestMachineSide(HubCase):
         self.assertEqual(wm.normalize_remote("garbage"), "")
 
 
+REAL_POST = wm._post_to_inbox
+
+
 class TestSendMessage(HubCase):
-    """A fake tmux: Enter makes the session busy, and `status` is what Claude reports."""
+    """`reacts` is the state Claude reports once a message is in its inbox."""
 
     def setUp(self):
         super().setUp()
         self.rows = {"s": {"name": "s", "claude_pid": 1, "claude_status": "idle"}}
-        self.keys, self.pasted, self.typing, self.starts = [], [], False, True
+        self.inbox, self.reacts = [], "busy"
+        (self.dir / "1.json").write_text(json.dumps({"messagingSocketPath": "/x.sock"}))
 
-        def send_keys(name, *k):
-            self.keys.append(k)
-            if k == ("Enter",) and self.starts:
-                self.rows[name]["claude_status"] = "busy"
-
-        def tmux(cmd, **kw):
-            if cmd[1] == "load-buffer":
-                self.pasted.append(kw["input"])
-            return mock.Mock(stdout="")
+        def post(path, text):
+            self.inbox.append(text)
+            self.rows["s"]["claude_status"] = self.reacts
         for p in (mock.patch.object(wm, "MAIL_FILE", self.dir / "mail.json"),
+                  mock.patch.object(wm, "SESSIONS_DIR", self.dir),
                   mock.patch.object(wm, "_mail_lock", None),
-                  mock.patch.dict(wm._mail_times, clear=True),
                   mock.patch.dict(wm._agent_status, device="mini", out=None),
                   mock.patch.object(wm, "get_tmux_sessions",
                                     side_effect=lambda: [dict(r) for r in self.rows.values()]),
-                  mock.patch.object(wm, "_send_keys", side_effect=send_keys),
-                  mock.patch.object(wm, "leave_copy_mode"),
-                  mock.patch.object(wm, "_someone_typing", side_effect=lambda n: self.typing),
-                  mock.patch.object(wm.subprocess, "run", side_effect=tmux),
+                  mock.patch.object(wm, "_post_to_inbox", side_effect=post),
                   mock.patch.object(wm.asyncio, "sleep", mock.AsyncMock())):
             p.start()
             self.addCleanup(p.stop)
@@ -389,70 +385,59 @@ class TestSendMessage(HubCase):
                 ("-t", ("", "", "")), ("a/b/c", ("", "", "")), ("", ("", "", ""))):
             self.assertEqual(wm.parse_session_link(raw), want, raw)
 
-    def test_typed_like_a_person_would_and_waits_otherwise(self):
-        for status in ("idle", "shell"):
-            self.status(status)
-            self.assertEqual(self.send(), {"ok": True, "started": True})
-            self.assertEqual(self.keys[-1], ("Enter",))
-        self.assertTrue(self.send()["working"])
-        self.keys.clear()
-        self.status("waiting")
-        self.assertTrue(self.send()["queued"])
-        self.step()
-        self.status("idle")
-        self.typing = True
-        self.step()
-        self.assertEqual(self.keys, [])
+    def test_the_terminal_is_never_touched(self):
+        """Typing disturbed whoever was working in that window."""
+        src = inspect.getsource(wm)
+        part = src[src.index("# --- Sending a message"):src.index("# --- Auto-sync ---")]
+        self.assertNotRegex(part, "send-keys|_send_keys|paste-buffer|copy_mode")
 
-    def test_refused_when_there_is_no_claude(self):
+    def test_delivered_whatever_claude_is_doing(self):
+        for before, reacts, state in (("idle", "busy", "started"), ("shell", "busy", "started"),
+                                      ("busy", "busy", "working"), ("waiting", "waiting", "working"),
+                                      ("idle", "waiting", "approval"), ("idle", "idle", "unread")):
+            self.status(before)
+            self.reacts = reacts
+            self.assertEqual(self.send()["state"], state)
+        self.assertEqual(len(self.inbox), 6)
+
+    def test_a_real_socket_gets_one_line_of_json(self):
+        path = str(self.dir / "i")
+        with socket.socket(socket.AF_UNIX) as srv:
+            srv.bind(path)
+            srv.listen(1)
+            got = []
+
+            def serve():
+                c, _ = srv.accept()
+                with c, c.makefile() as f:
+                    got.append(f.read())
+            t = threading.Thread(target=serve)
+            t.start()
+            REAL_POST(path, "a\nb")
+            t.join(5)
+        self.assertEqual(got[0].count("\n"), 1)
+        self.assertEqual(json.loads(got[0]), {
+            "type": "user", "message": {"role": "user", "content": "a\nb"}})
+
+    def test_refused_when_nobody_can_read_it(self):
+        (self.dir / "1.json").unlink()
+        self.assertIn("no inbox", self.send()["error"])
         self.rows["s"]["claude_pid"] = None
         self.assertFalse(self.send()["ok"])
         self.rows.clear()
         self.assertFalse(self.send()["ok"])
-        self.assertEqual(self.keys, [])
+        self.assertEqual(self.inbox, [])
 
-    def test_no_enter_when_a_question_comes_up_after_the_paste(self):
-        def ask(*a):
-            self.status("waiting")
-        self.status("busy")
-        with mock.patch.object(wm.asyncio, "sleep", mock.AsyncMock(side_effect=ask)):
-            self.assertTrue(self.send(notify=True)["queued"])
-        self.assertNotIn(("Enter",), self.keys)
-        self.status("busy")
-        with mock.patch.object(wm.asyncio, "sleep", mock.AsyncMock(side_effect=ask)):
-            self.step()
-        self.assertNotIn(("Enter",), self.keys)
-        self.status("busy")
-        self.step()
-        self.assertEqual(self.keys.count(("Enter",)), 1)
-        self.assertEqual(wm._mail()["queue"], [])
+    def test_a_dead_inbox_is_an_error(self):
+        with mock.patch.object(wm, "_post_to_inbox", side_effect=ConnectionRefusedError()):
+            self.assertFalse(self.send(notify=True)["ok"])
+        self.assertEqual(wm._mail()["watch"], [])
 
-    def test_no_enter_at_a_start_up_question(self):
-        self.status("")             # "Trust this folder?": no state yet, and Enter is No
-        self.assertIn("not started", self.send()["why"])
-        self.assertEqual(self.keys, [])
-
-    def test_queue_keeps_order_and_types_once(self):
-        self.status("waiting")
-        self.send("one")
-        self.send("two")
-        self.status("idle")
-        self.assertEqual(self.send("three")["why"], "other messages are waiting")
-        self.assertEqual(wm.MAIL_FILE.stat().st_mode & 0o777, 0o600)
-        for n in (1, 2, 3, 3):
-            self.status("idle")
-            self.step()
-            self.assertEqual(len(self.pasted), n)
-        self.assertEqual([p.split()[-1] for p in self.pasted], ["one", "two", "three"])
-
-    def test_a_message_that_waited_too_long_is_reported(self):
-        self.status("waiting")
-        self.send()
-        with mock.patch.object(wm, "MAIL_KEEP", -1):
-            (to, frm, said), = self.step()
-        self.assertEqual((to, frm), ("air/x", "mini/s"))
-        self.assertIn("never delivered", said)
-        self.assertEqual(self.pasted, [])
+    def test_the_sender_and_how_to_answer(self):
+        self.send("a\x1b[2J\r\nb")
+        self.assertIn("air/x. To answer: webmux send air/x <file>\n\na[2J\nb", self.inbox[-1])
+        self.send("done", notice=True)
+        self.assertNotIn("webmux send", self.inbox[-1])
 
     def test_notify_when_done(self):
         self.send(notify=True)
@@ -496,29 +481,8 @@ class TestSendMessage(HubCase):
             self.assertEqual(len(self.step(offline)), 1)
         self.assertEqual(wm._mail()["out"], [])
 
-    def test_two_claudes_cannot_go_on_for_ever(self):
-        for _ in range(wm.MAIL_PER_HOUR):
-            self.status("idle")
-            self.assertTrue(self.send()["ok"])
-        self.assertIn("limit", self.send()["error"])
-        self.assertTrue(self.send(sender="air/other")["ok"])
-
     def test_not_to_itself(self):
         self.assertFalse(self.send(sender="mini/s")["ok"])
-
-    def test_text_cannot_leave_the_paste(self):
-        self.send("a\x1b[201~\r!rm\x03\x9b\n\tb")
-        typed, = self.pasted
-        self.assertTrue(typed.startswith("[webmux] Message from the Claude session air/x,"))
-        self.assertIn("webmux send air/x <file>", typed)
-        self.assertTrue(typed.endswith("a[201~\n!rm\n\tb"), repr(typed))
-        self.status("idle")
-        self.send("done", notice=True)
-        self.assertNotIn("webmux send", self.pasted[-1])
-
-    def test_not_started_is_not_reported_as_started(self):
-        self.starts = False
-        self.assertEqual(self.send(), {"ok": True, "started": False})
 
     def test_empty_and_too_long(self):
         for text in ("", " \n", "\x1b", "x" * (wm.SEND_MAX + 1)):
@@ -527,7 +491,7 @@ class TestSendMessage(HubCase):
     def test_receiving_can_be_turned_off(self):
         with mock.patch.object(wm, "RECEIVE", False):
             self.assertFalse(run(wm._op_send(None, None, "", {"session": "s", "text": "x"}))["ok"])
-        self.assertEqual(self.keys, [])
+        self.assertEqual(self.inbox, [])
 
     def test_the_list_has_states_but_no_content(self):
         did, _ = hub.add_device("Air")
