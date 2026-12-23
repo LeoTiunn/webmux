@@ -2,6 +2,14 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-23 · KGTEH2HXKQ · v2.7.0: messages use Claude's inbox, no typing
+- Leo: typing disturbs the window being worked in; do it the way Claude Code does it between sessions on one Mac. That is an inbox socket per session (`messagingSocketPath` in `~/.claude/sessions/<pid>.json`); a script may post `{"type":"user","message":{"role":"user","content":"..."}}` to it. The format is in Claude Code's own help text, the socket in its cross-session-messaging docs.
+- So the hub carries the message between Macs, and webmux there posts it to the socket (9ce4f50, tag v2.7.0, tap 4c4a638, hub deployed). The queue, typing check and hourly limit were removed; Claude Code does its own throttling.
+- Remote Control was dropped: not needed, it goes through Anthropic, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` on the mini blocks it. The setting added for it was removed again.
+- webmux does not claim a permission mode for the sender, so a session that bypasses permissions asks first unless `crossSessionInbound` is `accept`.
+- Verified with real Claudes on the mini: idle, busy (read mid-work) and ask-first; a half-typed draft stayed in all of them. 182 + 54 tests. Not verified yet: 2.7.0 on both ends of two Macs.
+- The first hub deploy failed because the NAS refused the SSH login once; the second went through.
+
 ## 2026-12-23 · KGTEH2HXKQ · All three Macs on 2.6.1, upgraded by message
 - Both Airs upgraded themselves on request from the mini and reported back: 2.6.1, HTTP 200, tmux sessions kept. The 13 also saved the `/kt` skill; on the 15 auto mode blocked it.
 - The 13's first silence is explained: 2.5.0 messages didn't say how to reply.
