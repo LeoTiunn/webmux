@@ -2,6 +2,13 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-23 · KGTEH2HXKQ · v2.6.0: sessions on different Macs work together
+- Leo wants sessions on different Macs to collaborate like those on one Mac. Added `webmux sessions`, a reply command in every message, a queue, `--notify`, and a limit of 10 messages an hour per direction (6ac6d7e, tag v2.6.0, tap 3cf3550, hub deployed with `--update`).
+- Leo's rule for a sleeping Mac: don't retry, tell the caller. A target that is offline is reported at once; one that goes offline while working is reported by the hub after 1 minute. The only retry is a notice whose receiver, the caller's own Mac, is asleep (each minute, 1 hour).
+- The queue waits while Claude works, asks the user something, or someone typed in that session in the last 15 seconds (tmux `client_activity`; checked that output and resizing don't count). Kept in `~/.config/webmux/mail.json`.
+- Remote Control was considered as the alternative and not tried: it must be on in each session and goes through Anthropic.
+- Verified with two real Claudes on the mini: question and answer that stopped by itself, a queued message, the finished notice; the live hub lists all three Macs. 182 + 55 tests. Not verified: a delivery between two Macs, and the offline notice for real (unit tests only).
+
 ## 2026-12-23 · KGTEH2HXKQ · v2.5.0: `webmux send`, and /kt
 - Leo wants to say "kt to <hub link>" in any session and have the handover arrive on another Mac. Claude Code's own session messaging listed only sessions on the same Mac here.
 - Path: `webmux send` → this Mac's webmux → hub `/agent/send` (device token, so no password or code) → the target Mac types it into the session (c72f2c0, tag v2.5.0, tap 3422a83, hub deployed with `--update`).
