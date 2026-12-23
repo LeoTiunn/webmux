@@ -2,6 +2,12 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-22 · KGTEH2HXKQ · Hub page on a phone browser
+- Moving from Wi-Fi to mobile data can leave a socket that says OPEN but is dead. The hub page now pings the hub (on `online`, on return to the tab, every 15 s while visible) and reconnects after 4 s of silence. The hub answers in `_pump`; the ping never reaches a Mac. Hub only.
+- Phone layout: the sidebar button no longer covers the status text and stays above the keyboard; key row is taller; text fields are 16px so iOS doesn't zoom in.
+- Checked on the live hub with Playwright WebKit (iPhone 15): typing, key row, drawer, simulated dead socket. A real iPhone on LTE is not confirmed yet.
+- Chrome's phone emulation (`setDeviceMetricsOverride`) draws the terminal at twice its size. WebKit does not; test the terminal's look there.
+
 ## 2026-12-22 · KGTEH2HXKQ · Remote copy works; local copy untouched
 - Copying from a session through the hub never reached the clipboard. tmux sends OSC 52 with an empty target (`52;;<base64>`), and xterm's clipboard addon 0.1.0 accepts only `c` and drops the rest silently. Replaced it with our own handler; programs can no longer read the browser's clipboard.
 - Safari may refuse a write that comes back after the click; the text is then written on the next click or key.

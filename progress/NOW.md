@@ -3,6 +3,7 @@
 _Last updated: 2026-12-22 · KGTEH2HXKQ_
 
 ## In progress
+- Hub page on a phone browser: fixes are live. Next: Leo tries it on the iPhone over LTE.
 - ClaudeRemote v10.0.0 is released but untested on a real phone. Next: Leo updates the Pixel 10 (Settings → App Update), signs in, and opens a session.
 
 ## Watching

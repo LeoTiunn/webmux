@@ -225,6 +225,42 @@ console.log(opened.join(' '));"""
         self.assertEqual(out.stdout.strip(), "air/a+ mini/b+", out.stderr)
 
 
+class TestConnectionCheck(unittest.TestCase):
+    def test_hub_answers_ping_and_never_forwards_it(self):
+        class WS:
+            def __init__(self, msgs):
+                self.msgs, self.sent, self.closed = msgs, [], False
+
+            async def __aiter__(self):
+                for m in self.msgs:
+                    yield mock.Mock(type=wm.web.WSMsgType.TEXT, data=m)
+                await asyncio.sleep(0.01)
+
+            async def send_str(self, d):
+                self.sent.append(d)
+
+            async def close(self):
+                self.closed = True
+        phone, mac = WS(['{"type":"ping"}', '{"type":"live"}']), WS([])
+        run(wm._pump(phone, mac))
+        self.assertEqual(phone.sent, ['{"type":"pong"}'])
+        self.assertEqual(mac.sent, ['{"type":"live"}'])
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_silent_socket_reconnects_and_a_live_one_does_not(self):
+        src = Path(wm.__file__).read_text()
+        fn = src[src.index("var lastHeard = 0"):src.index("if (HUB) {\n  window.addEventListener('online'")]
+        js = """var HUB=true,WebSocket={OPEN:1},document={visibilityState:'visible'},activeSession='air/a',
+wsConnected=true,out=[],fire,now=1000; Date.now=()=>now; setTimeout=f=>{fire=f;return 1};
+function cancelReconnect(){} function connectSession(n){out.push('re:'+n)}
+var sock=()=>({readyState:1,send:d=>out.push('ping'),close:()=>out.push('close')}),ws=sock();
+""" + fn + """
+probeConnection(); lastHeard=900; probeConnection(); lastHeard=1100; fire();
+now=2000; probeConnection(); probeConnection(); fire(); console.log(out.join(' '));"""
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True)
+        self.assertEqual(out.stdout.strip(), "ping ping close re:air/a", out.stderr)
+
+
 class TestRemoteCopy(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "needs node")
     def test_osc52_forms(self):

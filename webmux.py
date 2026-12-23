@@ -3691,12 +3691,20 @@ HTML = r"""<!DOCTYPE html>
   @media (max-width: 768px) {
     #sidebar { position: fixed; height: 100%; z-index: 30; }
     #sidebar.collapsed { margin-left: calc(-1 * var(--sidebar-w)); }
-    #sidebar-toggle { display: flex !important; }
+    /* The button sits on the status bar here, so give it its own space: opaque, the
+       bar's text starts after it, and it follows the bar above the keyboard. */
+    #sidebar-toggle { display: flex !important; position: absolute; bottom: 6px; left: 6px;
+      width: 44px; background: var(--bg-sidebar-hover); color: var(--text-dim); opacity: 1;
+      box-shadow: -6px 0 0 var(--bg-sidebar), 6px 0 0 var(--bg-sidebar); }
+    .terminal-status { padding-left: 62px; }
   }
   @media (pointer: coarse) {
     .font-btn, .sb-icon, .upload-btn { min-width: 40px; min-height: 36px;
             display: inline-flex; align-items: center; justify-content: center; }
     .session-item, .repo-group, .category-header { min-height: 40px; }
+    .key-btn { padding: 10px 2px; }
+    /* iOS zooms the whole page in when a focused field is under 16px. */
+    .modal-search, .np-input, .xterm .xterm-helper-textarea { font-size: 16px; }
   }
 </style>
 </head>
@@ -4374,6 +4382,7 @@ function connectSession(name, isRetry, keepDrawer) {
   ws = new WebSocket(proto + '//' + location.host + '/ws/terminal?session=' +
     encodeURIComponent(name) + '&cols=' + cols + '&rows=' + rows);
   ws.binaryType = 'arraybuffer';
+  lastHeard = 0;
 
   ws.onopen = function() {
     wsConnected = true;
@@ -4389,8 +4398,11 @@ function connectSession(name, isRetry, keepDrawer) {
   };
 
   ws.onmessage = function(e) {
+    lastHeard = Date.now();
     if (e.data instanceof ArrayBuffer) {
       term.write(new Uint8Array(e.data));
+    } else if (HUB && e.data === '{"type":"pong"}') {
+      return;
     } else {
       term.write(e.data);
     }
@@ -4419,6 +4431,35 @@ document.addEventListener('visibilitychange', function() {
   cancelReconnect();
   connectSession(activeSession, true);
 });
+
+// Hub only: a phone moving from Wi-Fi to mobile data leaves a socket that still says
+// OPEN but is dead, so the screen freezes. Ask the hub; no answer means reconnect.
+var lastHeard = 0, probeTimer = null;
+function probeConnection() {
+  // lastHeard 0: the machine has not answered yet, which the hub times out itself.
+  if (!HUB || probeTimer || !lastHeard || !ws || ws.readyState !== WebSocket.OPEN) return;
+  var sock = ws, asked = Date.now();
+  sock.send('{"type":"ping"}');
+  probeTimer = setTimeout(function() {
+    probeTimer = null;
+    if (sock !== ws || lastHeard >= asked || document.visibilityState !== 'visible') return;
+    cancelReconnect();
+    sock.onclose = null;
+    sock.close();
+    ws = null;
+    wsConnected = false;
+    connectSession(activeSession, true);
+  }, 4000);
+}
+if (HUB) {
+  window.addEventListener('online', probeConnection);
+  document.addEventListener('visibilitychange', function() {
+    if (document.visibilityState === 'visible') probeConnection();
+  });
+  setInterval(function() {
+    if (document.visibilityState === 'visible') probeConnection();
+  }, 15000);
+}
 
 // --- Sessions ---
 
@@ -6488,6 +6529,9 @@ async def _pump(a, b):
             if msg.type == web.WSMsgType.BINARY:
                 await dst.send_bytes(msg.data)
             elif msg.type == web.WSMsgType.TEXT:
+                if src is a and msg.data == '{"type":"ping"}':
+                    await a.send_str('{"type":"pong"}')   # answered here, never typed in tmux
+                    continue
                 await dst.send_str(msg.data)
             else:
                 break
