@@ -2,6 +2,14 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-23 · KGTEH2HXKQ · v2.5.0: `webmux send`, and /kt
+- Leo wants to say "kt to <hub link>" in any session and have the handover arrive on another Mac. Claude Code's own session messaging listed only sessions on the same Mac here.
+- Path: `webmux send` → this Mac's webmux → hub `/agent/send` (device token, so no password or code) → the target Mac types it into the session (c72f2c0, tag v2.5.0, tap 3422a83, hub deployed with `--update`).
+- It simulates typing, so it sends only when Claude is `idle` or `shell`. Checked with a real Claude: a question and the `/model` menu both report `waiting`, and both are refused; so is `busy`. A `--wait` option was left out until it is needed.
+- A draft in the target's input box is cleared before the message is pasted (`C-u`, as Close and Sync do).
+- Accepted risk: a process on one joined Mac can now instruct Claude on the others. Settings → Messages turns receiving off per Mac (SECURITY.md).
+- Verified: 182 + 44 tests; a message from the mini through the live hub back to a session on the mini. Not verified: a delivery between two different Macs, because the Airs are still on an older version (the hub reports that correctly).
+
 ## 2026-12-22 · KGTEH2HXKQ · v2.4.2: sessions follow /clear
 - Symptom: a session renamed "webmux server" showed as `webmux-73fe91`. `/clear` keeps the claude process but changes `sessionId` in `~/.claude/sessions/<pid>.json`; webmux cached the id per pid and never read it again.
 - Worse than the name: restart-all and the reboot snapshot used the same id, so they would have reopened the conversation from before the `/clear`.
