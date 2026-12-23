@@ -2,7 +2,7 @@
 """webmux — Browser-based tmux terminal client.
 Full xterm.js terminal emulator connected to tmux sessions via WebSocket."""
 
-__version__ = "2.4.1"
+__version__ = "2.4.2"
 
 import asyncio
 import base64
@@ -410,8 +410,8 @@ def git_branch_for(cwd, now):
     return branch
 
 
-# Cache: claude pid -> conversation id. A claude process holds the same
-# transcript for its whole life, so this only needs resolving once per pid.
+# Last known claude pid -> conversation id, for when Claude's record can't be read.
+# Not a shortcut: `/clear` changes the conversation of a running process.
 # Pruned each sweep to the set of still-living pids.
 _CONV_ID_CACHE = {}  # type: Dict[int, Optional[str]]
 _UUID_RE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
@@ -466,9 +466,8 @@ def _resolve_conv_id(cpid, cmd):
     conversation to ~/.claude/sessions/<pid>.json as `sessionId`, keyed by pid.
     That's authoritative and covers the cases a `--resume <id>` cmdline scan
     misses (continue/fresh). Falls back to the cmdline id if the file's absent.
-    Cached by pid (a claude process keeps the same conversation for its life)."""
-    if cpid in _CONV_ID_CACHE:
-        return _CONV_ID_CACHE[cpid]
+    Read again every time: `/clear` moves the same process to a new conversation.
+    The cache only covers a record that can't be read right now."""
     conv = None
     # Primary: Claude's own per-pid session record.
     try:
@@ -478,7 +477,10 @@ def _resolve_conv_id(cpid, cmd):
             conv = sid
     except (OSError, ValueError):
         pass
-    # Fallback: `--resume <id>` on the command line.
+    # Fallbacks: the last id seen for this pid, then `--resume <id>` on the
+    # command line (which is what it was launched with, so possibly outdated).
+    if not conv:
+        conv = _CONV_ID_CACHE.get(cpid)
     if not conv:
         m = re.search(r"--resume\s+(" + _UUID_RE.pattern + r")", cmd)
         if m:

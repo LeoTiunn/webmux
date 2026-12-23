@@ -2138,6 +2138,45 @@ class TestRestartResumesEachPaneOwnConversation(unittest.TestCase):
         self.assertLess(last_exit, first_launch)
 
 
+class TestClearSwitchesConversation(unittest.TestCase):
+    """`/clear` starts a new conversation inside the SAME claude process, so a pid
+    does not pin a conversation. A cached id lost the session's name and made
+    restart-all and restore reopen the conversation from before the /clear."""
+
+    OLD = "11111111-1111-4111-8111-111111111111"
+    NEW = "22222222-2222-4222-8222-222222222222"
+    PID = 4242
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.rec = Path(tmp.name) / ("%d.json" % self.PID)
+        for p in (mock.patch.object(wm, "SESSIONS_DIR", Path(tmp.name)),
+                  mock.patch.dict(wm._CONV_ID_CACHE, clear=True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def resolve(self):
+        return wm._resolve_conv_id(self.PID, "claude --resume " + self.OLD)
+
+    def test_clear_moves_the_pane_to_the_new_conversation(self):
+        self.rec.write_text(json.dumps({"sessionId": self.OLD}))
+        self.assertEqual(self.resolve(), self.OLD)
+        self.rec.write_text(json.dumps({"sessionId": self.NEW}))
+        self.assertEqual(self.resolve(), self.NEW)
+
+    def test_an_unreadable_record_keeps_the_last_known_id(self):
+        self.rec.write_text(json.dumps({"sessionId": self.NEW}))
+        self.assertEqual(self.resolve(), self.NEW)
+        self.rec.write_text("{")   # caught mid-write
+        self.assertEqual(self.resolve(), self.NEW)
+
+    def test_a_cmdline_guess_does_not_outlive_the_real_record(self):
+        self.assertEqual(self.resolve(), self.OLD)
+        self.rec.write_text(json.dumps({"sessionId": self.NEW}))
+        self.assertEqual(self.resolve(), self.NEW)
+
+
 class TestNewSessionNeverContinues(unittest.TestCase):
     """The non-fresh New Session path already works out which conversation it would
     land on (the directory's newest) for its duplicate guard, then threw that away
