@@ -727,6 +727,40 @@ class TestMissingInputFix(unittest.TestCase):
                          % ord(m.group(1)))
         self.assertEqual(ord(m.group(2)), 0x0020)
 
+class TestVoiceInputFix(unittest.TestCase):
+    """iOS dictation replaces its own text as it listens, with no key events. xterm
+    forwarded every guess in full, so "小" + "小心，不要改" arrived as "小小心，不要改".
+
+    Checked in WebKit against the real page: replaced, deleted-and-reinserted and
+    marked text each arrive once; typing, IME, nbsp space and paste are unchanged.
+    """
+
+    def setUp(self):
+        self.src = (Path(__file__).resolve().parent / "webmux.py").read_text()
+        i = self.src.index("function installVoiceInputFix")
+        self.body = self.src[i:self.src.index("\nfunction ", i + 10)]
+
+    def test_is_gated_on_touch(self):
+        self.assertIn("if (IS_TOUCH) installVoiceInputFix(term)", self.src)
+
+    def test_leaves_the_textarea_and_the_browser_default_alone(self):
+        self.assertNotRegex(self.body, r"ta\.value\s*=[^=]")
+        self.assertNotIn("preventDefault", self.body)
+
+    def test_only_one_side_sends(self):
+        """Stopped above the textarea so xterm never sees it, and the other fix skips it."""
+        self.assertIn("root.addEventListener", self.body)
+        self.assertIn("stopPropagation", self.body)
+        self.assertIn("if (e.webmuxVoice) return;", self.src)
+
+    def test_paste_is_not_claimed(self):
+        self.assertNotIn("insertFromPaste", self.body)
+
+    def test_key_row_fences_off_earlier_text(self):
+        i = self.src.index("function sendKey(seq)")
+        self.assertIn("voiceFence", self.src[i:i + 200])
+
+
 class TestNoWebmuxOwnedSessionState(unittest.TestCase):
     """webmux must not keep its own idea of what sessions exist.
 

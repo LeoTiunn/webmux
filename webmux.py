@@ -4163,6 +4163,7 @@ function initTerminal() {
   // Touch only, so the desktop input path stays byte-identical. See the comment
   // on installMissingInputFix for why an interception layer is justified here
   // when the earlier installInputFix was not.
+  if (IS_TOUCH) installVoiceInputFix(term);
   if (IS_TOUCH) installMissingInputFix(term);
 
   term.onResize(function(size) {
@@ -4310,6 +4311,7 @@ function installMissingInputFix(term) {
     // Only plain text insertions. Composition is xterm's job and it does it
     // correctly — `isComposing` keeps us out of it entirely.
     if (e.inputType !== 'insertText' || e.isComposing) return;
+    if (e.webmuxVoice) return;           // installVoiceInputFix sends this one
     var data = e.data;
     if (!data) return;
 
@@ -4329,6 +4331,85 @@ function installMissingInputFix(term) {
       }
     }, 0);
   }, true);
+}
+
+// --- installVoiceInputFix(): dictation rewrites its text, so send only the change ---
+//
+// TOUCH ONLY. iOS dictation has no key events. It puts its first guess in the
+// textarea, then REPLACES it with a better one, again and again. xterm forwards
+// each `insertText` as if it were new, so "小心" + "小心，不要" arrives as
+// "小小心小心，不要". Here a keyless change is compared with what was there before:
+// DEL for what went away, then the new tail.
+//
+// Only one side may send. A keyless change reaches xterm through its `input` (or
+// composition) listener alone, so stopping that event on an ANCESTOR, before the
+// textarea sees it, leaves exactly one sender. Anything with a key down (typing,
+// Chinese IME, hardware keyboard) and paste are left alone.
+//
+// `base` is how much of the textarea may no longer be edited: after a key press the
+// cursor can be anywhere, so DEL must never reach back past that point.
+function installVoiceInputFix(term) {
+  var ta = term.textarea, root = term.element;
+  if (!ta || !root) return;
+  var keyAt = 0, before = '', base = 0, sock = null;
+  var composing = '';                   // '' | 'xterm' | 'voice'
+  var settling = 0;                     // xterm still reads the textarea after compositionend
+
+  function keyless() { return !keyAt || Date.now() - keyAt > 1000; }
+  function on(type, fn) {
+    root.addEventListener(type, function(e) { if (e.target === ta) fn(e); }, true);
+  }
+  function fence() { base = ta.value.length; }
+  term.voiceFence = fence;              // the key row sends without a key event
+
+  function mine(e) {
+    if (composing) return composing === 'voice';
+    return keyless() && Date.now() > settling &&
+      /^(insertText|insertReplacementText|insertDictationResult|deleteContentBackward|deleteContent)$/.test(e.inputType || '');
+  }
+
+  on('keydown', function() { keyAt = Date.now(); fence(); });
+  on('keyup', function() { keyAt = 0; });
+  on('blur', function() { keyAt = 0; });
+
+  on('compositionstart', function(e) {
+    composing = keyless() ? 'voice' : 'xterm';
+    if (composing === 'voice') { before = ta.value; e.stopPropagation(); }
+  });
+  on('compositionupdate', function(e) { if (composing === 'voice') e.stopPropagation(); });
+  on('compositionend', function(e) {
+    if (composing === 'voice') {
+      e.stopPropagation();
+      // Safari changes the text before this event, other browsers may do it after.
+      setTimeout(send, 0);
+    } else {
+      settling = Date.now() + 50;
+      setTimeout(fence, 0);
+    }
+    composing = '';
+  });
+
+  on('beforeinput', function(e) {
+    e.webmuxVoice = mine(e);
+    if (composing !== 'voice') before = ta.value;
+  });
+  on('input', function(e) {
+    if (!mine(e)) { fence(); return; }
+    e.stopPropagation();
+    send();
+  });
+
+  function send() {
+    if (sock !== ws) { sock = ws; base = Math.min(before.length, ta.value.length); }
+    var old = Array.from(before), now = Array.from(ta.value);
+    var fixed = Array.from(before.slice(0, base)).length;
+    before = ta.value;
+    var same = 0;
+    while (same < old.length && same < now.length && old[same] === now[same]) same++;
+    same = Math.max(same, Math.min(fixed, old.length));
+    var out = '\x7f'.repeat(old.length - same) + now.slice(same).join('').replace(/\u00a0/g, ' ');
+    if (out && ws && ws.readyState === WebSocket.OPEN) ws.send(new TextEncoder().encode(out));
+  }
 }
 
 function setConnStatus(text, ok) {
@@ -5675,6 +5756,7 @@ if (window.matchMedia('(pointer: coarse)').matches) {
 }
 
 function sendKey(seq) {
+  if (term && term.voiceFence) term.voiceFence();
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(new TextEncoder().encode(seq));
   }
