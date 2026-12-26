@@ -2,6 +2,11 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-25 · KGTEH2HXKQ · iPhone voice input repeated the sentence
+- Why: iOS dictation has no key events and replaces its own text as it listens; xterm 5.5.0 sent every guess in full ("小小心，不要改小心…"). `installVoiceInputFix` in `webmux.py` now sends DEL plus the new tail (013db5a). Touch only, and only when no key is down, so typing, Chinese IME, paste and desktop keep xterm's path.
+- Checked in Playwright WebKit against the real page: the old page gave Leo's exact repeated string, the new one a single sentence; the other input paths sent the same bytes as before. Claude Code handles DEL and text arriving in one chunk.
+- On the hub (`nas/deploy.sh --update`). Macs still serve 2.7.0's page on localhost; no release needed for phones. Not yet confirmed on a real iPhone.
+
 ## 2026-12-23 · KGTEH2HXKQ · All three Macs accept messages without asking
 - `"crossSessionInbound": "accept"` is in `~/.claude/settings.json` on each Mac, with Leo's yes given in a session on that Mac. Each has a backup next to it. Before this, Claude Code held each message from webmux for approval, because webmux does not state the sender's permission mode.
 - To undo it: `/config` → Messaging → Messages from your other sessions.
