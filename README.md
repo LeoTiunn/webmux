@@ -152,7 +152,7 @@ webmux new                                           # every computer and its re
 webmux new webmux --on air13 --name "fix login"      # open a new session there
 ```
 
-- New sessions are named `<repo> · <name> @<computer>`, so they can be told apart in the Claude
+- New sessions are named `<name> @<computer> · <repo>`, so they can be told apart in the Claude
   app too. Claude's `/rename` still changes it.
 - Nothing is typed: the other terminal, and a prompt half written there, stay as they are.
   Claude reads the message when it can, also in the middle of its work.

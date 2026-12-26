@@ -2,6 +2,10 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-26 · KGTEH2HXKQ · v2.9.1: the computer before the repo in session names
+- The Claude app's list cuts long names off, and `home-automation · main @...` lost the computer (Leo's iPad screenshot). Names are now `<name> @<computer> · <repo>`; the app shows the folder itself. The repo stays in the name because Claude Code adds a random suffix to equal names.
+- The mini's 11 sessions are renamed, without a restart (`app_all.py rename mini` in dotfiles). Both Airs were asked to update and do the same.
+
 ## 2026-12-26 · KGTEH2HXKQ · v2.9.0: name field in New Session
 - Leo wants to choose the name from webmux's + too. The field was removed earlier because Claude Code overwrote names; `claude -n` keeps them now. Optional: blank gives `main`, 2, 3. Repo and computer are added. The hub passes it on; Macs on 2.8.0 already accept it.
 - Return while a Chinese word is being picked does not press Create. 193 + 61 tests, and the dialog in WebKit at iPhone size with a Chinese name.

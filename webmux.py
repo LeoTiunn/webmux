@@ -2,7 +2,7 @@
 """webmux — Browser-based tmux terminal client.
 Full xterm.js terminal emulator connected to tmux sessions via WebSocket."""
 
-__version__ = "2.9.0"
+__version__ = "2.9.1"
 
 import asyncio
 import base64
@@ -871,13 +871,14 @@ def short_device(dev):
 
 def session_title(directory, label, used, device):
     # type: (str, Optional[str], Set[str], str) -> str
-    """`<repo> \u00b7 <label> @<computer>`. The Claude app lists the sessions of every
-    computer together and shows only this name, so all three are in it. Without a
-    label: `main`, then 2, 3... while those are open."""
+    """`<label> @<computer> \u00b7 <repo>`. The Claude app lists the sessions of every
+    computer together and cuts long names off at the end. The repo is last because the
+    app shows the folder anyway; it is there at all because Claude Code adds a random
+    suffix when two sessions have the same name. Without a label: `main`, then 2, 3..."""
     at = " @" + short_device(device) if device else ""
 
     def title(what):
-        return clean_title("%s \u00b7 %s%s" % (os.path.basename(directory.rstrip("/")), what, at))
+        return clean_title("%s%s \u00b7 %s" % (what, at, os.path.basename(directory.rstrip("/"))))
     label = clean_title(label)[:40]
     if label:
         return title(label)

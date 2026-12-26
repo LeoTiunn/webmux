@@ -2205,15 +2205,15 @@ class TestSessionTitle(unittest.TestCase):
 
     def test_repo_label_and_computer(self):
         self.assertEqual(wm.session_title("/d/L/webmux", None, set(), "mac-mini"),
-                         "webmux \u00b7 main @mini")
+                         "main @mini \u00b7 webmux")
         self.assertEqual(wm.session_title("/d/L/webmux/", "fix login", set(), "macbook-air-13"),
-                         "webmux \u00b7 fix login @air13")
-        self.assertEqual(wm.session_title("/d/webmux", None, set(), ""), "webmux \u00b7 main")
+                         "fix login @air13 \u00b7 webmux")
+        self.assertEqual(wm.session_title("/d/webmux", None, set(), ""), "main \u00b7 webmux")
 
     def test_a_second_one_gets_a_number(self):
-        used = {"webmux \u00b7 main @mini", "webmux \u00b7 2 @mini"}
+        used = {"main @mini \u00b7 webmux", "2 @mini \u00b7 webmux"}
         self.assertEqual(wm.session_title("/d/webmux", None, used, "mac-mini"),
-                         "webmux \u00b7 3 @mini")
+                         "3 @mini \u00b7 webmux")
 
     def test_nothing_in_a_title_can_reach_the_shell(self):
         for bad in ("a'; rm -rf ~; '", "$(id)", "`id`", "a\nb", "a\x1b[0m", "--resume x", "a!b\\"):
