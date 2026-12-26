@@ -2,6 +2,11 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-26 · KGTEH2HXKQ · Claude app tried as the phone screen
+- Leo asked whether the Claude app can replace webmux. Not fully: it shows the conversation, not a terminal, and nothing in its docs covers restore after a reboot or repo auto-sync. It can cover the phone while webmux keeps running the sessions.
+- This reopens the 2026-12-23 decision to leave Remote Control off. On the mini, with Leo's yes, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` (it blocks Remote Control) was replaced in `~/.claude/settings.json` by `DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING`, `DISABLE_FEEDBACK_COMMAND` and `DISABLE_AUTOUPDATER`. Backup: `settings.json.bak-rc`. Both Airs are unchanged.
+- `/rc` in this session connected, and voice from the app arrived once, without repeats (in Simplified Chinese). Transcripts of connected sessions are stored by Anthropic.
+
 ## 2026-12-25 · KGTEH2HXKQ · Phone message box replaces the voice input patch
 - Leo asked for a native solution instead of more patches. ✎ in the key row opens a normal text field; iOS handles voice, correction and Chinese itself, and the finished text goes to the terminal once (4d4954d). The xterm patch (013db5a) is removed: it still repeated on Leo's phone, and whether that was an old page was never settled.
 - An always-visible compose bar was removed before for taking room, so this one is closed until asked for and closes after sending. Return, Ent, ↑ and C-xs send its text. Drafts stay with their session; not connected keeps the text.
