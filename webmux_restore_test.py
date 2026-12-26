@@ -1916,7 +1916,7 @@ class TestEveryStateChangingRouteIsOriginGuarded(unittest.TestCase):
     def test_the_router_exposes_the_handlers_we_think_it_does(self):
         """If this list changes, the guard test below must have seen it."""
         self.assertEqual(self._post_handlers(), [
-            "api_close_session", "api_create_project", "api_create_session", "api_groups",
+            "api_close_session", "api_create_project", "api_create_session", "api_groups", "api_new",
             "api_restart_all", "api_restore", "api_send", "api_snapshot", "api_sync_session",
             "api_update", "api_upload", "handle_hub_join", "handle_login",
             "handle_settings",
@@ -2199,6 +2199,73 @@ class TestClearSwitchesConversation(unittest.TestCase):
         self.assertEqual(self.resolve(), self.OLD)
         self.rec.write_text(json.dumps({"sessionId": self.NEW}))
         self.assertEqual(self.resolve(), self.NEW)
+
+
+class TestSessionTitle(unittest.TestCase):
+    """The Claude app shows sessions of every computer in one list, by name only."""
+
+    def test_repo_label_and_computer(self):
+        self.assertEqual(wm.session_title("/d/L/webmux", None, set(), "mac-mini"),
+                         "webmux \u00b7 main @mini")
+        self.assertEqual(wm.session_title("/d/L/webmux/", "fix login", set(), "macbook-air-13"),
+                         "webmux \u00b7 fix login @air13")
+        self.assertEqual(wm.session_title("/d/webmux", None, set(), ""), "webmux \u00b7 main")
+
+    def test_a_second_one_gets_a_number(self):
+        used = {"webmux \u00b7 main @mini", "webmux \u00b7 2 @mini"}
+        self.assertEqual(wm.session_title("/d/webmux", None, used, "mac-mini"),
+                         "webmux \u00b7 3 @mini")
+
+    def test_nothing_in_a_title_can_reach_the_shell(self):
+        for bad in ("a'; rm -rf ~; '", "$(id)", "`id`", "a\nb", "a\x1b[0m", "--resume x", "a!b\\"):
+            t = wm.clean_title(bad)
+            self.assertNotRegex(t, r"['\"`$;!\\\n\x1b()]", bad)
+            self.assertFalse(t.startswith("-"), bad)
+        self.assertEqual(wm.clean_title("\u8a9e\u97f3 test"), "\u8a9e\u97f3 test")
+
+    def typed(self, **kw):
+        with mock.patch.object(wm.subprocess, "run") as r:
+            self.assertTrue(wm.create_session("s", "/d/webmux", **kw)["ok"])
+        return r.call_args_list[-1][0][0][4]
+
+    def test_the_title_is_typed_quoted(self):
+        cmd = self.typed(fresh=True, claude_name="webmux \u00b7 main @mini")
+        self.assertIn("claude -n 'webmux \u00b7 main @mini'", cmd)
+
+    def test_a_resumed_conversation_keeps_its_own_name(self):
+        cmd = self.typed(resume_id="232d77ac-18b8-42c1-a162-3e7d3ffb2ea1", claude_name="x")
+        self.assertNotIn("-n ", cmd)
+
+
+class TestPickPlace(unittest.TestCase):
+    def setUp(self):
+        def p(org, name):
+            return {"org": org, "name": name, "key": "github.com/%s/%s" % (org, name)}
+        self.places = {"device": "mac-mini", "devices": [
+            {"id": "mac-mini", "name": "Mac mini", "online": True,
+             "projects": [p("L", "webmux"), p("L", "dup"), p("M", "dup")]},
+            {"id": "macbook-air-13", "name": "Air", "online": True,
+             "projects": [p("L", "webmux"), p("L", "only")]},
+            {"id": "macbook-air-15", "name": "Air 15", "online": False,
+             "projects": [p("L", "only"), p("L", "far")]}]}
+
+    def pick(self, repo, on=""):
+        return wm.pick_place(self.places, repo, on)
+
+    def test_this_computer_first(self):
+        self.assertEqual(self.pick("WebMux"), ("mac-mini", "github.com/L/webmux", ""))
+
+    def test_a_named_computer(self):
+        for on in ("air13", "@air13", "macbook-air-13", "Air"):
+            self.assertEqual(self.pick("webmux", on)[0], "macbook-air-13", on)
+
+    def test_no_guessing(self):
+        self.assertIn("more than one repo", self.pick("dup")[2])
+        self.assertEqual(self.pick("M/dup")[1], "github.com/M/dup")
+        self.assertIn("more than one computer", self.pick("only")[2])
+        self.assertIn("offline", self.pick("far")[2])
+        self.assertIn("no repo", self.pick("nope")[2])
+        self.assertIn("no computer", self.pick("webmux", "imac")[2])
 
 
 class TestNewSessionNeverContinues(unittest.TestCase):

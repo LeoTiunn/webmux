@@ -2,7 +2,7 @@
 """webmux — Browser-based tmux terminal client.
 Full xterm.js terminal emulator connected to tmux sessions via WebSocket."""
 
-__version__ = "2.7.0"
+__version__ = "2.8.0"
 
 import asyncio
 import base64
@@ -15,6 +15,7 @@ import os
 import pty
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -31,7 +32,7 @@ from pathlib import Path
 # so a linter sees the import as unused and will offer to delete it. It is needed
 # for the annotations to resolve under a type checker; `ruff --fix` removed it once
 # and the loss is invisible at runtime, which is exactly why this note is here.
-from typing import Dict, List, Optional, Tuple  # noqa: F401
+from typing import Dict, List, Optional, Set, Tuple  # noqa: F401
 from urllib.parse import unquote, urlparse
 
 import aiohttp
@@ -855,6 +856,37 @@ def _valid_conv_id(cid):
     return bool(cid) and bool(_UUID_RE.fullmatch(cid or ""))
 
 
+def clean_title(raw):
+    # type: (Optional[str]) -> str
+    """A session title that is safe to type into a shell: letters of any language,
+    digits, spaces and a little punctuation."""
+    return " ".join(re.sub(r"[^\w .\u00b7@+-]", " ", raw or "").split())[:80].lstrip("-")
+
+
+def short_device(dev):
+    # type: (str) -> str
+    """`macbook-air-13` -> `air13`, `mac-mini` -> `mini`: short enough for a phone."""
+    return re.sub(r"^mac(book)?-", "", dev or "").replace("-", "")
+
+
+def session_title(directory, label, used, device):
+    # type: (str, Optional[str], Set[str], str) -> str
+    """`<repo> \u00b7 <label> @<computer>`. The Claude app lists the sessions of every
+    computer together and shows only this name, so all three are in it. Without a
+    label: `main`, then 2, 3... while those are open."""
+    at = " @" + short_device(device) if device else ""
+
+    def title(what):
+        return clean_title("%s \u00b7 %s%s" % (os.path.basename(directory.rstrip("/")), what, at))
+    label = clean_title(label)[:40]
+    if label:
+        return title(label)
+    n, t = 2, title("main")
+    while t in used:
+        t, n = title(str(n)), n + 1
+    return t
+
+
 def create_session(name, directory, resume_id=None, fresh=False, claude_name=None, branch=None):
     # type: (str, str, Optional[str], bool, Optional[str], Optional[str]) -> Dict
     # Harden the tmux session name: a stray '.' (e.g. "v1.2" or a "next.js" dir)
@@ -887,16 +919,12 @@ def create_session(name, directory, resume_id=None, fresh=False, claude_name=Non
         elif fresh:
             # A genuinely NEW session — never --continue.
             #
-            # `claude_name` is still honoured for API callers, but the New Session
-            # dialog no longer asks for one: Claude Code titles its own session and
-            # overwrites anything passed here, so the field only ever collected a
-            # value that was then discarded. The sidebar reads Claude's name, not
-            # this one.
+            # The name Claude Code, this sidebar and the Claude app all show. Claude
+            # keeps a name given at the start (checked on 2.1.356).
             cmd = "claude" + _F
-            if claude_name:
-                safe = clean_name(claude_name, fallback="")
-                if safe:
-                    cmd = "claude -n " + safe + _F
+            title = clean_title(claude_name)
+            if title:
+                cmd = "claude -n " + shlex.quote(title) + _F
         else:
             cmd = CLAUDE_CMD
         if cmd:
@@ -1747,9 +1775,15 @@ async def api_create_session(request):
     # back to `claude --continue`, which re-derives "newest in this directory" at
     # launch time and can land on one that another pane already holds. With no
     # conversation in the directory at all, start a fresh one.
+    title = None
+    if not target_conv:
+        used = {s.get("claude_name") or "" for s in get_tmux_sessions()}
+        title = session_title(directory, claude_name, used, _agent_status["device"])
     result = create_session(name, directory, resume_id=target_conv,
                             fresh=fresh or not target_conv,
-                            claude_name=claude_name, branch=branch)
+                            claude_name=title, branch=branch)
+    if result.get("ok") and title:
+        result["title"] = title
     return web.json_response(result, status=200 if result.get("ok") else 500)
 
 async def api_restart_all(request):
@@ -5523,8 +5557,8 @@ function submitNewSession() {
   var device = chosenDevice('ns-device');
   closeNewSession();
   // The tmux name is derived from the project directory — it only has to be
-  // unique and shell-safe. The name you actually READ in the sidebar comes from
-  // Claude Code, so there is nothing to ask for here.
+  // unique and shell-safe. The name you actually READ in the sidebar is Claude
+  // Code's, which the server sets from the repo and the computer.
   var base = projName(cwd).replace(/[^A-Za-z0-9_.-]/g, '-') || 'session';
   var taken = {};
   sessions.forEach(function(s) { taken[s.name] = true; });
@@ -6630,6 +6664,126 @@ async def api_peers(request):
     return web.json_response(dict(res, device=_agent_status["device"]))
 
 
+# --- Opening a session from another session: `webmux new` -------------------------
+#
+# The Claude app can only talk to sessions that exist. This lets any of them open one
+# more, in tmux like all others, on this or another joined machine.
+
+async def _places():
+    # type: () -> Dict
+    """Every machine and the projects on it."""
+    res = await _ask_hub("GET", "/agent/projects")
+    if not res.get("ok"):
+        state = await _in_thread(_agent_state)
+        res = {"ok": True, "only_here": res.get("error"), "devices": [
+            {"id": _agent_status["device"], "online": True, "projects": state["projects"]}]}
+    return dict(res, device=_agent_status["device"])
+
+
+def pick_place(places, repo, on):
+    # type: (Dict, str, str) -> Tuple[str, str, str]
+    """(device, project key, error). This machine first, unless another is named."""
+    devices, here = places["devices"], places["device"]
+    if on:
+        want = on.lower().lstrip("@")
+        devices = [d for d in devices
+                   if want in (d["id"], (d.get("name") or "").lower(), short_device(d["id"]))]
+        if not devices:
+            return "", "", "no computer called %s; there are: %s" % (
+                on, ", ".join(d["id"] for d in places["devices"]))
+    want = repo.lower().strip("/")
+    found = [(d, p) for d in devices for p in d["projects"] if want in (
+        p["name"].lower(), ("%s/%s" % (p["org"], p["name"])).lower(), p["key"].lower())]
+    if not found:
+        return "", "", "no repo called %s %s" % (
+            repo, "on " + devices[0]["id"] if on else "on any computer")
+    if not on:
+        found = [f for f in found if f[0]["id"] == here] or found
+    if len({p["key"] for _, p in found}) > 1:
+        return "", "", "more than one repo fits: " + ", ".join(
+            sorted({"%s/%s" % (p["org"], p["name"]) for _, p in found}))
+    if len({d["id"] for d, _ in found}) > 1:
+        return "", "", "it is on more than one computer, choose one with --on: " + ", ".join(
+            sorted({d["id"] for d, _ in found}))
+    dev, project = found[0]
+    if not dev["online"]:
+        return "", "", "%s is offline" % dev["id"]
+    return dev["id"], project["key"], ""
+
+
+async def api_places(request):
+    """`webmux new` without a repo: what there is to choose from."""
+    if not check_auth(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    return web.json_response(await _places())
+
+
+async def api_new(request):
+    """`webmux new <repo>`: open a new session there."""
+    bad = _reject_cross_origin(request)
+    if bad is not None:
+        return bad
+    if not check_auth(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    b = await request.json()
+    dev, key, error = pick_place(await _places(), str(b.get("repo") or ""), str(b.get("on") or ""))
+    if error:
+        return web.json_response({"ok": False, "error": error})
+    m = {"project": key, "fresh": True, "label": str(b.get("label") or ""),
+         "branch": b.get("branch") or None}
+    if dev == _agent_status["device"]:
+        async with aiohttp.ClientSession() as local:
+            res = await _op_create(local, None, "", m)
+        if res.get("ok"):
+            res["name"] = _address("", res["name"])
+    else:
+        res = await _ask_hub("POST", "/agent/create", json=dict(m, device=dev))
+    return web.json_response(res)
+
+
+def new_command(args):
+    # type: (List[str]) -> int
+    """`webmux new [repo] [--on computer] [--name name] [--branch branch]`."""
+    opts, rest, args = {}, [], list(args)
+    while args:
+        a = args.pop(0)
+        if a in ("--on", "--name", "--branch") and args:
+            opts[a] = args.pop(0)
+        else:
+            rest.append(a)
+    if len(rest) > 1 or any(a.startswith("-") for a in rest) or (opts and not rest):
+        print("usage: webmux new <repo> [--on computer] [--name name] [--branch branch]\n"
+              "  Without anything: list the computers and their repos.", file=sys.stderr)
+        return 2
+    if not rest:
+        res = _ask_webmux("/api/places")
+        if not res.get("ok"):
+            print("webmux new: %s" % res.get("error", "unknown error"), file=sys.stderr)
+            return 1
+        for d in res["devices"]:
+            print("%s%s%s" % (d["id"] or "this computer",
+                              " (this one)" if d["id"] and d["id"] == res["device"] else "",
+                              "" if d["online"] else " (offline)"))
+            for p in sorted(d["projects"], key=lambda p: p["name"].lower()):
+                print("  " + p["name"] + ("  (%s)" % p["org"] if p["org"] else ""))
+        return 0
+    res = _ask_webmux("/api/new", {"repo": rest[0], "on": opts.get("--on"),
+                                   "label": opts.get("--name"), "branch": opts.get("--branch")})
+    if not res.get("ok"):
+        print("not opened: %s" % res.get("error", "unknown error"), file=sys.stderr)
+        return 1
+    print("opened %s as: %s" % (res["name"], res.get("title") or "(no name)"), flush=True)
+    for _ in range(25):
+        time.sleep(1)
+        rows = _ask_webmux("/api/peers").get("sessions") or []
+        if any(s["name"] == res["name"] and s["status"] for s in rows):
+            print("Claude is running there")
+            return 0
+    print("Claude has not finished starting. Open it in webmux: it may ask whether to trust "
+          "the folder.")
+    return 0
+
+
 def _this_session():
     # type: () -> str
     """The tmux session this command runs in."""
@@ -6909,6 +7063,8 @@ async def _op_progress(local, out, url, m):
 
 
 async def _op_create(local, out, url, m):
+    if m.get("by") and not RECEIVE:     # asked for by another machine, not in the hub's page
+        return {"ok": False, "error": "that machine does not accept requests (its Settings)"}
     rid = m.get("resume_id") or None
     dirs = _key_dirs.get(m["project"], [])
     directory = _conv_dirs.get(rid) if rid else (dirs[0] if dirs else None)
@@ -6922,7 +7078,8 @@ async def _op_create(local, out, url, m):
         name, n = "%s-%d" % (base, n), n + 1
     return await _local_post(local, "/api/sessions/create", {
         "name": name, "directory": directory, "resume_id": rid,
-        "fresh": bool(m.get("fresh")), "branch": m.get("branch") or None})
+        "fresh": bool(m.get("fresh")), "branch": m.get("branch") or None,
+        "claude_name": m.get("label") or None})
 
 
 async def _op_create_project(local, out, url, m):
@@ -7158,6 +7315,8 @@ def _build_app():
     app.router.add_post("/api/sessions/sync", api_sync_session)
     app.router.add_post("/api/send", api_send)
     app.router.add_get("/api/peers", api_peers)
+    app.router.add_get("/api/places", api_places)
+    app.router.add_post("/api/new", api_new)
     app.router.add_get("/api/progress", api_progress)
     app.router.add_post("/hub/join", handle_hub_join)
     app.router.add_post("/api/upload", api_upload)
@@ -7234,6 +7393,8 @@ def main():
         sys.exit(send_command(sys.argv[2:]))
     if sys.argv[1:2] == ["sessions"]:
         sys.exit(sessions_command(sys.argv[2:]))
+    if sys.argv[1:2] == ["new"]:
+        sys.exit(new_command(sys.argv[2:]))
     # Reap pty children even when the WebSocket teardown never runs (cancelled
     # task, child exiting on its own). Installed before serving so no connection
     # can pre-date it.

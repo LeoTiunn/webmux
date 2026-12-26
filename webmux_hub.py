@@ -338,6 +338,29 @@ async def hub_agent_sessions(request):
     return web.json_response({"ok": True, "sessions": out})
 
 
+async def hub_agent_projects(request):
+    """`webmux new`: which projects are on which machine."""
+    return web.json_response({"ok": True, "devices": [
+        {"id": d["id"], "name": d["name"], "online": d["online"],
+         "projects": [{k: p[k] for k in ("org", "name", "key")}
+                      for p in _device(d["id"]).state.get("projects") or []]}
+        for d in _hub_devices()]})
+
+
+async def hub_agent_create(request):
+    """`webmux new` on one machine opens an empty session on another."""
+    bad = wm._reject_cross_origin(request)
+    if bad is not None:
+        return bad
+    b = await request.json()
+    if b.get("device") not in _device_registry():
+        return web.json_response({"ok": False, "error": "no such device on the hub"})
+    dev = _device(b["device"])
+    return _qualified(dev, await dev.ask(
+        "create", timeout=30, project=b.get("project") or "", fresh=True,
+        branch=b.get("branch"), label=b.get("label"), by=request["device"]))
+
+
 async def hub_agent_upload(request):
     """The machine collects the browser's upload; the body is never stored here."""
     fut = _claim_dialback(request)
@@ -648,6 +671,8 @@ def _build_hub_app():
     app.router.add_get("/agent/upload", hub_agent_upload)
     app.router.add_post("/agent/send", hub_agent_send)
     app.router.add_get("/agent/sessions", hub_agent_sessions)
+    app.router.add_get("/agent/projects", hub_agent_projects)
+    app.router.add_post("/agent/create", hub_agent_create)
     app.router.add_get("/ws/terminal", hub_terminal_ws)
     app.router.add_get("/api/devices", hub_devices)
     app.router.add_get("/api/sessions", hub_sessions)

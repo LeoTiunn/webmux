@@ -148,8 +148,12 @@ stashes or forces.
 webmux sessions                                      # every session, its state and address
 webmux send --notify air-13/webmux request.md        # or paste the session's web address
 echo "tests pass" | webmux send mac-mini/webmux
+webmux new                                           # every computer and its repos
+webmux new webmux --on air13 --name "fix login"      # open a new session there
 ```
 
+- New sessions are named `<repo> · <name> @<computer>`, so they can be told apart in the Claude
+  app too. Claude's `/rename` still changes it.
 - Nothing is typed: the other terminal, and a prompt half written there, stay as they are.
   Claude reads the message when it can, also in the middle of its work.
 - Claude Code may ask you on that machine before it reads one. To always deliver:
@@ -181,7 +185,7 @@ All settings at **http://localhost:3033/settings**. Stored in `~/.config/webmux/
 | `WEBMUX_RESTORE` | on | Recreate saved sessions at startup after a reboot |
 | `WEBMUX_SNAPSHOT_INTERVAL` | 60 | Seconds between session-list snapshots |
 | `WEBMUX_RESTORE_STAGGER` | 1.5 | Seconds between each session resume |
-| `WEBMUX_RECEIVE` | on | Accept `webmux send` from other machines on the hub |
+| `WEBMUX_RECEIVE` | on | Accept `webmux send` and `webmux new` from other machines on the hub |
 | `WEBMUX_REMOTE` | *(off)* | `1` enables the HTTPS listener for other devices |
 | `WEBMUX_REMOTE_PORT` | 3034 | Port of that listener |
 | `WEBMUX_REMOTE_ALLOW` | *(empty)* | Allowed network, e.g. `192.168.1.0/24`. Required; must be a private range |

@@ -320,6 +320,31 @@ class TestMachineSide(HubCase):
         res = run(wm._op_create(None, None, "", {"project": "/etc", "fresh": True}))
         self.assertFalse(res["ok"])
 
+    def test_new_from_another_machine_can_be_refused(self):
+        with mock.patch.object(wm, "RECEIVE", False):
+            res = run(wm._op_create(None, None, "", {"project": "k", "fresh": True, "by": "air"}))
+        self.assertIn("does not accept", res["error"])
+
+    def test_new_on_another_machine(self):
+        did, _ = hub.add_device("Air")
+        dev = hub._device(did)
+        dev.state = {"projects": [{"org": "L", "name": "p", "key": "github.com/L/p"}]}
+        dev.ask = mock.AsyncMock(return_value={"ok": True, "name": "p-2", "title": "t"})
+        got = json.loads(run(hub.hub_agent_projects(self.req("GET", "/agent/projects"))).body)
+        self.assertEqual(got["devices"], [{"id": "air", "name": "Air", "online": False,
+                         "projects": [{"org": "L", "name": "p", "key": "github.com/L/p"}]}])
+        for device, ok in (("air", True), ("ghost", False)):
+            r = self.req("POST", "/agent/create")
+            r["device"] = "mini"
+            r.json = mock.AsyncMock(return_value={"device": device, "project": "github.com/L/p",
+                                                  "label": "x", "by": "fake", "resume_id": "z"})
+            res = json.loads(run(hub.hub_agent_create(r)).body)
+            self.assertEqual(res["ok"], ok)
+        dev.ask.assert_called_once()
+        self.assertEqual(res.get("name"), None)
+        self.assertEqual(dev.ask.call_args[1]["by"], "mini")
+        self.assertNotIn("resume_id", dev.ask.call_args[1])
+
     def test_tls_is_always_verified(self):
         src = inspect.getsource(wm._agent_connect)
         self.assertIn("create_default_context", src)
