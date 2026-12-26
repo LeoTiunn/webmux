@@ -6,7 +6,7 @@ _Last updated: 2026-12-26 · KGTEH2HXKQ_
 - The `/kt` skill is on the mini and the Air 13. On the Air 15, Claude's auto mode blocked saving it; Leo decides there, in the `dotfiles` session. Don't resend it.
 
 ## Watching
-- All sessions of all Macs in the Claude app: mini 11/11, Air 15 8/8, Air 13 6/7. Open on the Air 13, for Leo: `/rc` in `dotfiles`, and the resume question in `MiFa` and `home-automation`. See also what the app shows for a session closed in webmux.
+- All 26 sessions of the three Macs are in the Claude app; new ones connect by themselves. Still to see: what the app shows for a session closed in webmux.
 - Phone message box (✎) is on the hub; Leo to confirm voice input on the iPhone. The Macs' own page has it from 2.8.0.
 - The hub's certificate ends 2027-02-26. After the router renews it: export it again (web UI, WAN → DDNS), then `nas/deploy.sh <host> cert.pem key.pem`. Without those arguments the script turns the public address off.
 
