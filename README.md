@@ -185,6 +185,7 @@ All settings at **http://localhost:3033/settings**. Stored in `~/.config/webmux/
 | `WEBMUX_RESTORE` | on | Recreate saved sessions at startup after a reboot |
 | `WEBMUX_SNAPSHOT_INTERVAL` | 60 | Seconds between session-list snapshots |
 | `WEBMUX_RESTORE_STAGGER` | 1.5 | Seconds between each session resume |
+| `WEBMUX_ARCHIVE_CLOSES` | on | A session archived in the Claude app is closed here too, once it is idle with an empty prompt and no background job. The conversation stays and can be resumed. Three or more at once are left open |
 | `WEBMUX_RECEIVE` | on | Accept `webmux send` and `webmux new` from other machines on the hub |
 | `WEBMUX_REMOTE` | *(off)* | `1` enables the HTTPS listener for other devices |
 | `WEBMUX_REMOTE_PORT` | 3034 | Port of that listener |

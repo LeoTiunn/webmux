@@ -2,7 +2,7 @@
 """webmux — Browser-based tmux terminal client.
 Full xterm.js terminal emulator connected to tmux sessions via WebSocket."""
 
-__version__ = "2.9.1"
+__version__ = "2.10.0"
 
 import asyncio
 import base64
@@ -6365,6 +6365,121 @@ async def close_session(name, force=False):
     return {"ok": False, "error": "the shell did not exit; the session is still open"}
 
 
+# --- Archived in the Claude app: close it here too --------------------------------
+#
+# A session closed here leaves the Claude app by itself. The other way round, archiving in
+# the app only cuts the connection and Claude keeps running. Claude Code writes down why it
+# was cut, and only that one reason counts: sleep and a lost network look different.
+
+ARCHIVE_CLOSES = os.environ.get("WEBMUX_ARCHIVE_CLOSES", "on").lower() not in (
+    "0", "off", "false", "no")
+_ARCHIVE_WAIT = 20     # seconds: time to see whether many go at once
+_ARCHIVE_MANY = 3      # this many together is not a person tapping Archive
+_SGR_RE = re.compile(r"\x1b\[([0-9;]*)m")
+
+
+def _archived_notice(cwd, conv_id):
+    # type: (str, str) -> str
+    """Id of the newest Remote Control line in the transcript, if it says archived."""
+    proj = find_project_dir(cwd)
+    try:
+        with open(proj / (conv_id + ".jsonl"), "rb") as f:
+            f.seek(max(0, os.path.getsize(f.name) - 65536))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except (OSError, TypeError):
+        return ""
+    for line in reversed(lines):
+        if '"informational"' not in line or "Remote Control" not in line:
+            continue
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        said = str(o.get("content"))
+        if o.get("subtype") == "informational" and said.startswith("Remote Control"):
+            return str(o.get("uuid")) if "ended or archived from another" in said else ""
+    return ""
+
+
+def _typed_text(screen):
+    # type: (str) -> Optional[str]
+    """What is written at Claude's prompt on a screen captured with colours. Dim text is
+    Claude's own suggestion and does not count. None: no prompt on the screen."""
+    line = next((x for x in reversed(screen.splitlines())
+                 if _SGR_RE.sub("", x).startswith("\u276f")), None)
+    if line is None:
+        return None
+    out, dim, cursor = "", False, False
+    for i, part in enumerate(_SGR_RE.split(line)):
+        if i % 2 == 0:
+            out += "" if dim or cursor else part
+            continue
+        codes = [c or "0" for c in part.split(";")]
+        while codes:
+            c = codes.pop(0)
+            if c in ("38", "48") and codes:      # a colour: its numbers are not styles
+                del codes[:2 if codes[0] == "5" else 4]
+            elif c == "0":
+                dim = cursor = False
+            elif c in ("2", "22"):
+                dim = c == "2"
+            elif c in ("7", "27"):
+                cursor = c == "7"
+    return out.lstrip("\u276f").replace("\u00a0", " ").strip()
+
+
+def _prompt_is_empty(name):
+    # type: (str) -> bool
+    try:
+        r = subprocess.run(["tmux", "capture-pane", "-e", "-p", "-t", name],
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0 and _typed_text(r.stdout) == ""
+
+
+def _archive_step(seen, now):
+    # type: (Dict[int, Dict], float) -> List[str]
+    """Names of sessions to close now. `seen` remembers each Claude between calls."""
+    rows = {s["claude_pid"]: s for s in get_tmux_sessions()
+            if s.get("claude_pid") and s.get("conv_id")}
+    for pid in [p for p in seen if p not in rows]:
+        del seen[pid]
+    for pid, s in rows.items():
+        reg = _read_json(SESSIONS_DIR / ("%d.json" % pid), {})
+        if reg.get("bridgeSessionId"):
+            seen[pid] = {"notice": _archived_notice(s["cwd"], s["conv_id"])}
+        elif pid in seen and "at" not in seen[pid]:
+            notice = _archived_notice(s["cwd"], s["conv_id"])
+            # A notice that was there while it was connected is an old one.
+            if notice and notice != seen[pid]["notice"]:
+                seen[pid]["at"] = now
+    marked = {p: w["at"] for p, w in seen.items() if w.get("at")}
+    for pid, at in marked.items():
+        if sum(abs(at - other) <= _ARCHIVE_WAIT for other in marked.values()) >= _ARCHIVE_MANY:
+            seen[pid]["at"] = 0        # leave it open, for good
+            print("webmux: %s was archived together with others; left open" % rows[pid]["name"],
+                  file=sys.stderr, flush=True)
+    return [rows[p]["name"] for p, w in seen.items()
+            if w.get("at") and now - w["at"] > _ARCHIVE_WAIT
+            and rows[p].get("claude_status") == "idle" and _prompt_is_empty(rows[p]["name"])]
+
+
+async def _archive_loop():
+    seen = {}  # type: Dict[int, Dict]
+    while True:
+        try:
+            for name in await _in_thread(_archive_step, seen, time.monotonic()):
+                res = await close_session(name)
+                print("webmux: %s was archived in the Claude app: %s" % (
+                    name, "closed" if res.get("ok") else res.get("error")),
+                    file=sys.stderr, flush=True)
+        except Exception as e:                                  # noqa: BLE001
+            print("webmux: archive check failed: %s: %s" % (type(e).__name__, e),
+                  file=sys.stderr, flush=True)
+        await asyncio.sleep(5)
+
+
 async def api_close_session(request):
     bad = _reject_cross_origin(request)
     if bad is not None:
@@ -7392,6 +7507,8 @@ async def _on_startup(app):
             print("webmux — session restore failed: %s" % e)
     app["tasks"]["snapshot"] = asyncio.ensure_future(_snapshot_loop())
     app["tasks"]["mail"] = asyncio.ensure_future(_mail_loop())
+    if ARCHIVE_CLOSES:
+        app["tasks"]["archive"] = asyncio.ensure_future(_archive_loop())
     if AUTOSYNC:
         app["tasks"]["autosync"] = asyncio.ensure_future(_autosync_loop())
     _restart_agent(app)

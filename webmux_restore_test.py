@@ -2236,6 +2236,118 @@ class TestSessionTitle(unittest.TestCase):
         self.assertNotIn("-n ", cmd)
 
 
+class TestArchivedInTheApp(unittest.TestCase):
+    CUT = "Remote Control disconnected \u2014 this session was ended or archived from another device or app (code 4090)"
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir, self.seen, self.now = Path(d.name), {}, 1000.0
+        self.rows, self.empty = [], True
+        for k, v in (("SESSIONS_DIR", self.dir), ("find_project_dir", lambda cwd: self.dir),
+                     ("get_tmux_sessions", lambda: self.rows),
+                     ("_prompt_is_empty", lambda name: self.empty)):
+            p = mock.patch.object(wm, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch("sys.stderr")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def session(self, pid):
+        self.rows.append({"name": "s%d" % pid, "claude_pid": pid, "conv_id": "c%d" % pid,
+                          "cwd": "/d", "claude_status": "idle"})
+        self.bridge(pid, "session_x")
+
+    def bridge(self, pid, to):
+        (self.dir / ("%d.json" % pid)).write_text(json.dumps({"bridgeSessionId": to}))
+
+    def cut(self, pid, said=CUT, uuid="u1"):
+        with open(self.dir / ("c%d.jsonl" % pid), "a") as f:
+            f.write(json.dumps({"type": "system", "subtype": "informational", "content": said,
+                                "uuid": uuid}) + "\n")
+        self.bridge(pid, None)
+
+    def step(self, after=5):
+        self.now += after
+        return wm._archive_step(self.seen, self.now)
+
+    def test_archived_is_closed_after_a_moment(self):
+        self.session(1)
+        self.assertEqual(self.step(), [])
+        self.cut(1)
+        self.assertEqual(self.step(), [])
+        self.assertEqual(self.step(30), ["s1"])
+
+    def test_only_that_reason(self):
+        self.session(1)
+        self.step()
+        self.cut(1, "Remote Control disconnected \u2014 could not reach the server")
+        self.step()
+        self.assertEqual(self.step(60), [])
+
+    def test_never_connected_or_no_reason(self):
+        self.session(1)
+        self.bridge(1, None)
+        self.session(2)
+        self.step()
+        self.bridge(2, None)
+        self.step()
+        self.assertEqual(self.step(60), [])
+
+    def test_text_in_the_conversation_is_not_a_notice(self):
+        self.session(1)
+        self.step()
+        with open(self.dir / "c1.jsonl", "w") as f:
+            f.write(json.dumps({"type": "user", "message": {"content": self.CUT + '"informational"'}}))
+        self.bridge(1, None)
+        self.step()
+        self.assertEqual(self.step(60), [])
+
+    def test_waits_until_nothing_can_be_lost(self):
+        self.session(1)
+        self.step()
+        self.cut(1)
+        self.step()
+        for status in ("busy", "shell", "waiting", ""):
+            self.rows[0]["claude_status"] = status
+            self.assertEqual(self.step(60), [], status)
+        self.rows[0]["claude_status"], self.empty = "idle", False
+        self.assertEqual(self.step(60), [])
+        self.empty = True
+        self.assertEqual(self.step(), ["s1"])
+
+    def test_connected_again_is_left_open(self):
+        self.session(1)
+        self.step()
+        self.cut(1)
+        self.step()
+        self.bridge(1, "session_y")
+        self.assertEqual(self.step(60), [])
+        self.bridge(1, None)          # cut for no known reason; the old notice is still there
+        self.step()
+        self.assertEqual(self.step(60), [])
+
+    def test_many_at_once_are_left_open(self):
+        for pid in (1, 2, 3):
+            self.session(pid)
+        self.step()
+        for pid in (1, 2, 3):
+            self.cut(pid)
+        self.step()
+        self.assertEqual(self.step(60), [])
+        self.assertEqual(self.step(600), [])
+
+    def test_what_counts_as_typed(self):
+        for line, want in (("\x1b[39m\u276f\u00a0\x1b[7m \x1b[0m", ""),
+                           ("\u276f\u00a0\x1b[38;5;2mgreen\x1b[38;2;7;2;2m too\x1b[7m \x1b[0m", "green too"),
+                           ("\u276f\u00a0half a\x1b[7m \x1b[0m", "half a"),
+                           ("\u276f\u00a0\x1b[7mt\x1b[0;2mry this\x1b[0m", ""),
+                           ("\u276f\u00a0\x1b[7mt\x1b[27;2mry this\x1b[0m", "")):
+            self.assertEqual(wm._typed_text("\u276f old\n" + line + "\n  status"), want, line)
+        self.assertIsNone(wm._typed_text("$ ls"))
+
+
 class TestPickPlace(unittest.TestCase):
     def setUp(self):
         def p(org, name):
