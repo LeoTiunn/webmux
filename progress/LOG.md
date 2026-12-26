@@ -7,6 +7,7 @@ Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with 
 - `webmux new [repo] [--on computer] [--name name]` opens a session in tmux on any joined Mac, through the hub. The `open` skill (dotfiles, `common/`) lets any session do it from plain speech. Not `claude remote-control`: sessions it starts are not in tmux, so webmux would not show them.
 - Mini: all 11 sessions renamed, restarted and in the app, `xbee` and `solaredge` too; those two were asked to start their background jobs again. Tried for real: a session asked by plain speech opened one in dotfiles. 193 + 60 tests; hub and tap on 2.8.0.
 - Airs: `common/claude/app_all.py` in dotfiles does one Mac. The Air 15 was asked to run it; the Air 13 was offline. Not tried yet: `webmux new --on` another Mac.
+- Later the same day: the Air 15 reported 8 of 8 in the app, the Air 13 6 of 7. Its `dotfiles` was left alone because something was at its prompt; `/rc` there is enough, that Mac never had the blocking variable. `webmux new --on air15` from the mini worked.
 
 ## 2026-12-26 · KGTEH2HXKQ · Claude app tried as the phone screen
 - Leo asked whether the Claude app can replace webmux. Not fully: it shows the conversation, not a terminal, and nothing in its docs covers restore after a reboot or repo auto-sync. It can cover the phone while webmux keeps running the sessions.
