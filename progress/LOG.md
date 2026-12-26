@@ -2,6 +2,11 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-25 · KGTEH2HXKQ · Phone key row: C-bb and C-xs
+- Leo's two most used combos with Claude, C-b C-b (background) and C-x C-s, replace plain C-b and Tab (ba28f85). ⇧Tab stays. On the hub.
+- Checked with a real Claude on tmux: C-x C-s sent the typed text at once and moved the running command to the background; the C-b C-b button sends both bytes, its effect was not seen live because nothing was running by then.
+- Open pages don't reload after a hub deploy, they only reconnect. Leo's dictation right after the deploy still repeated; not known yet whether that was an old page. The new buttons show which page a phone has. `/mobile-debug` now logs keydown/keyup too.
+
 ## 2026-12-25 · KGTEH2HXKQ · iPhone voice input repeated the sentence
 - Why: iOS dictation has no key events and replaces its own text as it listens; xterm 5.5.0 sent every guess in full ("小小心，不要改小心…"). `installVoiceInputFix` in `webmux.py` now sends DEL plus the new tail (013db5a). Touch only, and only when no key is down, so typing, Chinese IME, paste and desktop keep xterm's path.
 - Checked in Playwright WebKit against the real page: the old page gave Leo's exact repeated string, the new one a single sentence; the other input paths sent the same bytes as before. Claude Code handles DEL and text arriving in one chunk.
