@@ -6,7 +6,7 @@ _Last updated: 2026-12-26 · KGTEH2HXKQ_
 - The `/kt` skill is on all three Macs (Air 15 since 2026-12-26, Leo agreed there).
 
 ## Watching
-- All 26 sessions of the three Macs are in the Claude app; new ones connect by themselves. Still to see: what the app shows for a session closed in webmux.
+- All 26 sessions of the three Macs are in the Claude app; new ones connect by themselves. Close them in webmux: that removes them from the app too; archiving in the app leaves Claude running on the Mac.
 - Phone message box (✎) is on the hub; Leo to confirm voice input on the iPhone. The Macs' own page has it from 2.8.0.
 - The hub's certificate ends 2027-02-26. After the router renews it: export it again (web UI, WAN → DDNS), then `nas/deploy.sh <host> cert.pem key.pem`. Without those arguments the script turns the public address off.
 
