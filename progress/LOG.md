@@ -2,6 +2,12 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-26 · KGTEH2HXKQ · v2.8.0: `webmux new`, names with repo and computer
+- Leo wants every session of all three Macs in the Claude app, in order, and to open new ones from there. The app lists all computers together by name only, so new sessions are named `<repo> · <name> @<computer>` (313d9ea). Claude Code keeps a name given with `-n`; the old note that it overwrites it no longer holds (2.1.356).
+- `webmux new [repo] [--on computer] [--name name]` opens a session in tmux on any joined Mac, through the hub. The `open` skill (dotfiles, `common/`) lets any session do it from plain speech. Not `claude remote-control`: sessions it starts are not in tmux, so webmux would not show them.
+- Mini: all 11 sessions renamed, restarted and in the app, `xbee` and `solaredge` too; those two were asked to start their background jobs again. Tried for real: a session asked by plain speech opened one in dotfiles. 193 + 60 tests; hub and tap on 2.8.0.
+- Airs: `common/claude/app_all.py` in dotfiles does one Mac. The Air 15 was asked to run it; the Air 13 was offline. Not tried yet: `webmux new --on` another Mac.
+
 ## 2026-12-26 · KGTEH2HXKQ · Claude app tried as the phone screen
 - Leo asked whether the Claude app can replace webmux. Not fully: it shows the conversation, not a terminal, and nothing in its docs covers restore after a reboot or repo auto-sync. It can cover the phone while webmux keeps running the sessions.
 - This reopens the 2026-12-23 decision to leave Remote Control off. On the mini, with Leo's yes, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` (it blocks Remote Control) was replaced in `~/.claude/settings.json` by `DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING`, `DISABLE_FEEDBACK_COMMAND` and `DISABLE_AUTOUPDATER`. Backup: `settings.json.bak-rc`. Both Airs are unchanged.
