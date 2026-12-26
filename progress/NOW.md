@@ -6,11 +6,12 @@ _Last updated: 2026-12-26 · KGTEH2HXKQ_
 - The `/kt` skill is on all three Macs (Air 15 since 2026-12-26, Leo agreed there).
 
 ## Watching
-- All 26 sessions of the three Macs are in the Claude app; new ones connect by themselves. Close them in webmux: that removes them from the app too; archiving in the app leaves Claude running on the Mac.
+- All 26 sessions of the three Macs are in the Claude app; new ones connect by themselves. Closing in webmux removes a session from the app; archiving in the app closes it in webmux (2.10.1).
 - Phone message box (✎) is on the hub; Leo to confirm voice input on the iPhone. The Macs' own page has it from 2.8.0.
 - The hub's certificate ends 2027-02-26. After the router renews it: export it again (web UI, WAN → DDNS), then `nas/deploy.sh <host> cert.pem key.pem`. Without those arguments the script turns the public address off.
 
 ## Done recently
+- 2026-12-26: webmux 2.10.1 released: archived in the app = closed here. → [LOG.md](LOG.md)
 - 2026-12-26: webmux 2.9.1 released: session names are `<name> @<computer> · <repo>`. → [LOG.md](LOG.md)
 - 2026-12-26: webmux 2.9.0 released: name field in New Session. → [LOG.md](LOG.md)
 - 2026-12-26: webmux 2.8.0 released: `webmux new`, names with repo and computer; on the mini and the hub. → [LOG.md](LOG.md)

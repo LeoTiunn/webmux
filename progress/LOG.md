@@ -2,6 +2,11 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-26 · KGTEH2HXKQ · v2.10.1: archived in the Claude app closes it here
+- Leo wants both sides in sync. Claude Code has no setting for it, so webmux watches for its "ended or archived from another device" line in the transcript and closes the session the usual way (`_archive_loop`). Only when idle, with an empty prompt and no background job; three or more at once are left open, because Claude Code can archive sessions by itself. Off with `WEBMUX_ARCHIVE_CLOSES=off`.
+- 2.10.0 missed it: the line is written about 10 s before `bridgeSessionId` is cleared, and was taken for an old one. Fixed in 2.10.1; then archiving in the app closed a test session on the mini by itself. 203 + 61 tests.
+- Both Airs were asked to update. The hub stays on 2.9.1, nothing in it changed.
+
 ## 2026-12-26 · KGTEH2HXKQ · Closing a session: webmux against the Claude app
 - Tried with two empty sessions. Closed in webmux: it is gone from the app's list too. Archived in the app: Claude keeps running on the Mac and only Remote Control stops (code 4090); `/rc` there brings it back. So close in webmux. Delete in the app was not tried.
 - All 26 sessions of the three Macs have the new names. The mini's `game-consoles` stayed "Chat on kgteh2hxkq-local" in the app after `/rename` and `--remote-control <name>`; renaming it in the app was the way.
