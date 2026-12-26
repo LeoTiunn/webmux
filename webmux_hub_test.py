@@ -345,6 +345,16 @@ class TestMachineSide(HubCase):
         self.assertEqual(dev.ask.call_args[1]["by"], "mini")
         self.assertNotIn("resume_id", dev.ask.call_args[1])
 
+    def test_the_page_can_name_a_new_session(self):
+        did, _ = hub.add_device("Air")
+        dev = hub._device(did)
+        dev.ask = mock.AsyncMock(return_value={"ok": True, "name": "p"})
+        r = self.req("POST", "/api/sessions/create")
+        r.json = mock.AsyncMock(return_value={"device": did, "directory": "k", "fresh": True,
+                                              "claude_name": "x"})
+        self.assertTrue(json.loads(run(hub.hub_create_session(r)).body)["ok"])
+        self.assertEqual(dev.ask.call_args[1]["label"], "x")
+
     def test_tls_is_always_verified(self):
         src = inspect.getsource(wm._agent_connect)
         self.assertIn("create_default_context", src)

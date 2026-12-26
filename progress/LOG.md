@@ -2,6 +2,10 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-26 · KGTEH2HXKQ · v2.9.0: name field in New Session
+- Leo wants to choose the name from webmux's + too. The field was removed earlier because Claude Code overwrote names; `claude -n` keeps them now. Optional: blank gives `main`, 2, 3. Repo and computer are added. The hub passes it on; Macs on 2.8.0 already accept it.
+- Return while a Chinese word is being picked does not press Create. 193 + 61 tests, and the dialog in WebKit at iPhone size with a Chinese name.
+
 ## 2026-12-26 · KGTEH2HXKQ · v2.8.0: `webmux new`, names with repo and computer
 - Leo wants every session of all three Macs in the Claude app, in order, and to open new ones from there. The app lists all computers together by name only, so new sessions are named `<repo> · <name> @<computer>` (313d9ea). Claude Code keeps a name given with `-n`; the old note that it overwrites it no longer holds (2.1.356).
 - `webmux new [repo] [--on computer] [--name name]` opens a session in tmux on any joined Mac, through the hub. The `open` skill (dotfiles, `common/`) lets any session do it from plain speech. Not `claude remote-control`: sessions it starts are not in tmux, so webmux would not show them.

@@ -1384,19 +1384,18 @@ class TestNoHardcodedOrgOrSessionName(unittest.TestCase):
         self.assertNotIn("leo-chang", hint,
                          "the New Project dialog still shows a hardcoded org")
 
-    def test_new_session_does_not_ask_for_a_name(self):
-        self.assertNotIn("ns-name", self.src,
-                         "the session-name field is back; Claude Code overwrites it")
-        self.assertNotIn("Session name", self.src)
+    def test_new_session_offers_a_name(self):
+        """It was removed while Claude Code overwrote the name; `claude -n` now keeps it."""
+        self.assertIn('id="ns-name"', self.src)
 
     def test_new_session_still_offers_the_branch(self):
         """Branch is NOT cosmetic — it checks out or creates one, so it must stay."""
         self.assertIn("ns-branch", self.src)
 
-    def test_create_session_no_longer_sends_a_claude_name(self):
+    def test_create_session_sends_the_name(self):
         i = self.code.index("function submitNewSession")
         body = self.code[i:self.code.index("\nfunction ", i + 10)]
-        self.assertNotIn("claude_name:", body)
+        self.assertIn("claude_name: label", body)
         self.assertIn("branch:", body)
 
     def test_project_hint_is_not_a_hardcoded_path(self):

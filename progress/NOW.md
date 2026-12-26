@@ -11,6 +11,7 @@ _Last updated: 2026-12-26 · KGTEH2HXKQ_
 - The hub's certificate ends 2027-02-26. After the router renews it: export it again (web UI, WAN → DDNS), then `nas/deploy.sh <host> cert.pem key.pem`. Without those arguments the script turns the public address off.
 
 ## Done recently
+- 2026-12-26: webmux 2.9.0 released: name field in New Session. → [LOG.md](LOG.md)
 - 2026-12-26: webmux 2.8.0 released: `webmux new`, names with repo and computer; on the mini and the hub. → [LOG.md](LOG.md)
 - 2026-12-26: Remote Control works on the mini; voice from the Claude app does not repeat. → [LOG.md](LOG.md)
 - 2026-12-25: phone message box ✎ for voice, keys C-bb and C-xs, pages reload after a hub update. → [LOG.md](LOG.md)

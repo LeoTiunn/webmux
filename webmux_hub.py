@@ -508,7 +508,7 @@ async def hub_create_session(request):
     dev = _device(did)
     return _qualified(dev, await dev.ask(
         "create", timeout=30, project=b.get("directory") or "", resume_id=b.get("resume_id"),
-        fresh=bool(b.get("fresh")), branch=b.get("branch")))
+        fresh=bool(b.get("fresh")), branch=b.get("branch"), label=b.get("claude_name")))
 
 
 async def hub_create_project(request):

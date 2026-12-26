@@ -2,7 +2,7 @@
 """webmux — Browser-based tmux terminal client.
 Full xterm.js terminal emulator connected to tmux sessions via WebSocket."""
 
-__version__ = "2.8.0"
+__version__ = "2.9.0"
 
 import asyncio
 import base64
@@ -3924,17 +3924,16 @@ HTML = r"""<!DOCTYPE html>
       <span class="modal-close" onclick="closeNewSession()">&times;</span>
     </div>
     <div class="np-body">
-      <!-- No session-name field on purpose. The name shown in the sidebar comes
-           from Claude Code's own session registry, and Claude overwrites whatever
-           was passed at creation (its auto-title, or /rename). So asking for a
-           name here only ever produced a value that got discarded. -->
       <div class="np-device" style="display:none;margin-bottom:16px">
         <label class="np-label" for="ns-device">Device</label>
         <select class="np-input" id="ns-device" onchange="warnSharedDir()"></select>
       </div>
+      <label class="np-label" for="ns-name">Name <span style="opacity:.6;text-transform:none;font-weight:400">(optional — repo and computer are added)</span></label>
+      <input class="np-input" id="ns-name" placeholder="blank = main, 2, 3..." maxlength="40" autocomplete="off" spellcheck="false"
+             style="margin-bottom:16px" onkeydown="nsKey(event)" />
       <label class="np-label" for="ns-branch">Git branch <span style="opacity:.6;text-transform:none;font-weight:400">(optional — checkout / create)</span></label>
       <input class="np-input" id="ns-branch" placeholder="blank = current branch" autocomplete="off" spellcheck="false"
-             onkeydown="if(event.key==='Enter')submitNewSession();if(event.key==='Escape')closeNewSession()" />
+             onkeydown="nsKey(event)" />
       <div class="np-hint" id="ns-warn" style="display:none;color:var(--red)"></div>
     </div>
     <div class="np-actions">
@@ -5531,6 +5530,7 @@ function warnSharedDir() {
 function newSessionInProject(cwd) {
   nsCwd = cwd;
   document.getElementById('ns-branch').value = '';
+  document.getElementById('ns-name').value = '';
   warnSharedDir();
   if (HUB) {
     // Only devices that hold this project: a hub never clones one for you.
@@ -5542,7 +5542,7 @@ function newSessionInProject(cwd) {
     });
   } else { fillDevices('ns-device'); }
   document.getElementById('ns-modal').classList.add('open');
-  setTimeout(function() { document.getElementById('ns-branch').focus(); }, 40);
+  setTimeout(function() { document.getElementById('ns-name').focus(); }, 40);
 }
 
 function closeNewSession() {
@@ -5550,10 +5550,18 @@ function closeNewSession() {
   nsCwd = null;
 }
 
+function nsKey(e) {
+  // Return also picks a word in the Chinese keyboard: that one is not "Create".
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key === 'Enter') submitNewSession();
+  if (e.key === 'Escape') closeNewSession();
+}
+
 function submitNewSession() {
   if (!nsCwd) return;
   var cwd = nsCwd;
   var branch = document.getElementById('ns-branch').value.trim();
+  var label = document.getElementById('ns-name').value.trim();
   var device = chosenDevice('ns-device');
   closeNewSession();
   // The tmux name is derived from the project directory — it only has to be
@@ -5567,7 +5575,7 @@ function submitNewSession() {
   fetch('/api/sessions/create', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({name: name, directory: cwd, fresh: true,
-      branch: branch || null, device: device})
+      branch: branch || null, claude_name: label || null, device: device})
   }).then(function(r) { return r.json(); }).then(function(data) {
     if (data.ok) {
       setTimeout(function() {
