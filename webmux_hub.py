@@ -263,6 +263,8 @@ async def hub_terminal_ws(request):
         return bad
     ws = web.WebSocketResponse(heartbeat=30)
     await ws.prepare(request)
+    if await _page_is_old(request, ws):
+        return ws
     dev, name = _split_session(request.query.get("session", ""))
     try:
         cols = max(2, min(500, int(request.query.get("cols", "80"))))
@@ -518,9 +520,34 @@ async def hub_sync_session(request):
     return web.json_response(await dev.ask("sync", session=name))
 
 
+PAGE_ID = hashlib.sha256(wm.HTML.encode()).hexdigest()[:10]
+OLD_PAGE = ("\x1b[2J\x1b[H\r\n webmux 已更新，請重新整理這個頁面。\r\n"
+            " 從主畫面開的：完全關掉再打開。\r\n\r\n webmux was updated: reload this page.\r\n")
+
+
 async def hub_html(request):
-    return web.Response(text=wm.HTML.replace("var HUB = false;", "var HUB = true;", 1),
-                        content_type="text/html")
+    page = wm.HTML.replace("var HUB = false;", "var HUB = true;", 1)
+    return web.Response(text=page.replace("var PAGE_ID = '';", "var PAGE_ID = '%s';" % PAGE_ID, 1),
+                        content_type="text/html", headers={"Cache-Control": "no-store"})
+
+
+async def _page_is_old(request, ws):
+    """An open page only reconnects after a deploy, so it would run old code for days.
+    Pages that know their build reload themselves. An iPhone page from before that
+    gets a notice instead of a session. Other clients (ClaudeRemote) send no build."""
+    page = request.query.get("page", "")
+    iphone = "iPhone" in request.headers.get("User-Agent", "")
+    print("terminal: page=%s iphone=%s" % (re.sub(r"[^0-9a-f]", "", page)[:10] or "none", iphone), flush=True)
+    if page and page != PAGE_ID:
+        await ws.send_str('{"type":"stale"}')
+    elif not page and iphone:
+        await ws.send_str(OLD_PAGE)
+    else:
+        return False
+    async for msg in ws:
+        if msg.type == web.WSMsgType.TEXT and '"ping"' in msg.data:
+            await ws.send_str('{"type":"pong"}')
+    return True
 
 
 def _devices_html(joined=None):

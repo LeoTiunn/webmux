@@ -3157,8 +3157,32 @@ HTML = r"""<!DOCTYPE html>
      default and shown only under `pointer: coarse`, so a desktop never pays for
      it. Keys share the width evenly (ClaudeRemote uses weight(1f) for the same
      reason): eleven fixed-width keys would overflow a 393px screen. */
+  /* Phone message box: a normal field, so voice, autocorrect and the Chinese keyboard
+     are the system's own. Nothing reaches the terminal until Send. Opened from the
+     key row and gone after sending, so it takes no room from the terminal. */
+  .compose { display: none; }
   .key-row { display: none; }
   @media (pointer: coarse) {
+    .compose.open {
+      display: flex; gap: 6px; align-items: flex-end;
+      padding: 6px 6px 3px;
+      background: var(--bg-sidebar);
+      border-top: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    #compose-box {
+      flex: 1; min-width: 0; resize: none; overflow-y: auto;
+      height: 40px; max-height: 140px; padding: 8px 12px; box-sizing: border-box;
+      border: 1px solid var(--border); border-radius: 12px; outline: none;
+      background: var(--bg-sidebar-hover); color: var(--text);
+      font-family: inherit; font-size: 16px; line-height: 22px;
+    }
+    #compose-box:focus { border-color: var(--accent); }
+    #compose-open { color: var(--accent); font-size: 16px; line-height: 14px; }
+    #compose-send {
+      width: 44px; height: 40px; border: 0; border-radius: 12px; flex-shrink: 0;
+      background: var(--accent); color: var(--bg-sidebar); font-size: 20px;
+    }
     .key-row {
       display: flex; gap: 3px;
       padding: 3px 4px;
@@ -3720,7 +3744,7 @@ HTML = r"""<!DOCTYPE html>
     .font-btn, .sb-icon, .upload-btn { min-width: 40px; min-height: 36px;
             display: inline-flex; align-items: center; justify-content: center; }
     .session-item, .repo-group, .category-header { min-height: 40px; }
-    .key-btn { padding: 10px 2px; }
+    .key-btn { padding: 10px 0; }
     /* iOS zooms the whole page in when a focused field is under 16px. */
     .modal-search, .np-input, .xterm .xterm-helper-textarea { font-size: 16px; }
   }
@@ -3781,7 +3805,12 @@ HTML = r"""<!DOCTYPE html>
   <!-- Sequences are HTML character references (&#27; = ESC, &#3; = ^C, ...), NOT
        JS escapes: an HTML attribute is literal text, so data-seq="\x1b" would
        send the four characters backslash-x-1-b instead of one ESC byte. -->
+  <div class="compose" id="compose">
+    <textarea id="compose-box" rows="1" enterkeyhint="send" placeholder="Message" aria-label="Message"></textarea>
+    <button id="compose-send" aria-label="Send">&#8593;</button>
+  </div>
   <div class="key-row" id="key-row">
+    <span class="key-btn" id="compose-open" role="button" aria-label="Write or speak a message">&#9998;</span>
     <span class="key-btn" data-seq="&#27;">Esc</span>
     <span class="key-btn" data-seq="&#3;">C-c</span>
     <span class="key-btn" data-seq="&#2;&#2;">C-bb</span>
@@ -3923,6 +3952,7 @@ HTML = r"""<!DOCTYPE html>
 // every joined device: session names become "<device>/<name>" and a project's cwd
 // becomes its key, so nearly everything below is unaware of the difference.
 var HUB = false;
+var PAGE_ID = '';     // set by the hub: which build of this page is running
 var activeSession = null;
 var sessions = [];
 var devices = [];
@@ -4168,7 +4198,6 @@ function initTerminal() {
   // Touch only, so the desktop input path stays byte-identical. See the comment
   // on installMissingInputFix for why an interception layer is justified here
   // when the earlier installInputFix was not.
-  if (IS_TOUCH) installVoiceInputFix(term);
   if (IS_TOUCH) installMissingInputFix(term);
 
   term.onResize(function(size) {
@@ -4316,7 +4345,6 @@ function installMissingInputFix(term) {
     // Only plain text insertions. Composition is xterm's job and it does it
     // correctly — `isComposing` keeps us out of it entirely.
     if (e.inputType !== 'insertText' || e.isComposing) return;
-    if (e.webmuxVoice) return;           // installVoiceInputFix sends this one
     var data = e.data;
     if (!data) return;
 
@@ -4336,85 +4364,6 @@ function installMissingInputFix(term) {
       }
     }, 0);
   }, true);
-}
-
-// --- installVoiceInputFix(): dictation rewrites its text, so send only the change ---
-//
-// TOUCH ONLY. iOS dictation has no key events. It puts its first guess in the
-// textarea, then REPLACES it with a better one, again and again. xterm forwards
-// each `insertText` as if it were new, so "小心" + "小心，不要" arrives as
-// "小小心小心，不要". Here a keyless change is compared with what was there before:
-// DEL for what went away, then the new tail.
-//
-// Only one side may send. A keyless change reaches xterm through its `input` (or
-// composition) listener alone, so stopping that event on an ANCESTOR, before the
-// textarea sees it, leaves exactly one sender. Anything with a key down (typing,
-// Chinese IME, hardware keyboard) and paste are left alone.
-//
-// `base` is how much of the textarea may no longer be edited: after a key press the
-// cursor can be anywhere, so DEL must never reach back past that point.
-function installVoiceInputFix(term) {
-  var ta = term.textarea, root = term.element;
-  if (!ta || !root) return;
-  var keyAt = 0, before = '', base = 0, sock = null;
-  var composing = '';                   // '' | 'xterm' | 'voice'
-  var settling = 0;                     // xterm still reads the textarea after compositionend
-
-  function keyless() { return !keyAt || Date.now() - keyAt > 1000; }
-  function on(type, fn) {
-    root.addEventListener(type, function(e) { if (e.target === ta) fn(e); }, true);
-  }
-  function fence() { base = ta.value.length; }
-  term.voiceFence = fence;              // the key row sends without a key event
-
-  function mine(e) {
-    if (composing) return composing === 'voice';
-    return keyless() && Date.now() > settling &&
-      /^(insertText|insertReplacementText|insertDictationResult|deleteContentBackward|deleteContent)$/.test(e.inputType || '');
-  }
-
-  on('keydown', function() { keyAt = Date.now(); fence(); });
-  on('keyup', function() { keyAt = 0; });
-  on('blur', function() { keyAt = 0; });
-
-  on('compositionstart', function(e) {
-    composing = keyless() ? 'voice' : 'xterm';
-    if (composing === 'voice') { before = ta.value; e.stopPropagation(); }
-  });
-  on('compositionupdate', function(e) { if (composing === 'voice') e.stopPropagation(); });
-  on('compositionend', function(e) {
-    if (composing === 'voice') {
-      e.stopPropagation();
-      // Safari changes the text before this event, other browsers may do it after.
-      setTimeout(send, 0);
-    } else {
-      settling = Date.now() + 50;
-      setTimeout(fence, 0);
-    }
-    composing = '';
-  });
-
-  on('beforeinput', function(e) {
-    e.webmuxVoice = mine(e);
-    if (composing !== 'voice') before = ta.value;
-  });
-  on('input', function(e) {
-    if (!mine(e)) { fence(); return; }
-    e.stopPropagation();
-    send();
-  });
-
-  function send() {
-    if (sock !== ws) { sock = ws; base = Math.min(before.length, ta.value.length); }
-    var old = Array.from(before), now = Array.from(ta.value);
-    var fixed = Array.from(before.slice(0, base)).length;
-    before = ta.value;
-    var same = 0;
-    while (same < old.length && same < now.length && old[same] === now[same]) same++;
-    same = Math.max(same, Math.min(fixed, old.length));
-    var out = '\x7f'.repeat(old.length - same) + now.slice(same).join('').replace(/\u00a0/g, ' ');
-    if (out && ws && ws.readyState === WebSocket.OPEN) ws.send(new TextEncoder().encode(out));
-  }
 }
 
 function setConnStatus(text, ok) {
@@ -4455,6 +4404,7 @@ function connectSession(name, isRetry, keepDrawer) {
     wsConnected = false;
   }
 
+  composeSwitch(name);
   activeSession = name;
   localStorage.setItem('webmux-last-session', name);
   if (HUB) rememberForDevice(name);
@@ -4481,7 +4431,8 @@ function connectSession(name, isRetry, keepDrawer) {
 
   var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   ws = new WebSocket(proto + '//' + location.host + '/ws/terminal?session=' +
-    encodeURIComponent(name) + '&cols=' + cols + '&rows=' + rows);
+    encodeURIComponent(name) + '&cols=' + cols + '&rows=' + rows +
+    (PAGE_ID ? '&page=' + PAGE_ID : ''));
   ws.binaryType = 'arraybuffer';
   lastHeard = 0;
 
@@ -4504,6 +4455,8 @@ function connectSession(name, isRetry, keepDrawer) {
       term.write(new Uint8Array(e.data));
     } else if (HUB && e.data === '{"type":"pong"}') {
       return;
+    } else if (HUB && e.data === '{"type":"stale"}') {
+      location.reload();             // the hub has a newer page than this one
     } else {
       term.write(e.data);
     }
@@ -5761,12 +5714,66 @@ if (window.matchMedia('(pointer: coarse)').matches) {
 }
 
 function sendKey(seq) {
-  if (term && term.voiceFence) term.voiceFence();
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(new TextEncoder().encode(seq));
   }
-  if (term) term.focus();
+  // Already typing in the message box: stay there.
+  if (term && document.activeElement !== composeBox) term.focus();
 }
+
+// --- Message box (phone) ---
+// The terminal takes keys one at a time, but voice input keeps rewriting the whole
+// sentence, so talking to the terminal repeats it. Here the browser owns the text
+// until it is sent. Tapping the terminal still types into it directly.
+var composeBox = document.getElementById('compose-box');
+var composeDrafts = {};   // session -> unsent text, so a draft never goes to another session
+
+function composeShow(open) {
+  document.getElementById('compose').classList.toggle('open', open);
+  if (open) composeFit();
+}
+
+function composeFit() {
+  composeBox.style.height = '40px';
+  composeBox.style.height = Math.min(composeBox.scrollHeight + 2, 140) + 'px';
+}
+
+function composeSwitch(name) {
+  if (name === activeSession) return;
+  if (activeSession) composeDrafts[activeSession] = composeBox.value;
+  composeBox.value = composeDrafts[name] || '';
+  composeShow(!!composeBox.value);
+}
+
+// Text first, then the key on its own: in one piece Claude would take Return as part of
+// a paste. Not connected: keep the text.
+function composeSend(key) {
+  var sock = ws, text = composeBox.value.replace(/\u00a0/g, ' ').replace(/\s+$/, '');
+  if (!sock || sock.readyState !== WebSocket.OPEN) return;
+  composeBox.value = '';
+  composeBox.blur();      // ends voice input too, or iOS puts the sentence back
+  composeShow(false);
+  function out(t) { if (sock.readyState === WebSocket.OPEN) sock.send(new TextEncoder().encode(t)); }
+  if (!text) { out(key); return; }
+  out(text.indexOf('\n') < 0 ? text : '\x1b[200~' + text.replace(/\n/g, '\r') + '\x1b[201~');
+  setTimeout(function() { out(key); }, 200);
+}
+
+composeBox.addEventListener('input', composeFit);
+composeBox.addEventListener('blur', function() { if (!composeBox.value.trim()) composeShow(false); });
+// click, not pointerdown: iOS raises the keyboard only for a finished tap.
+document.getElementById('compose-open').addEventListener('click', function() {
+  if (!activeSession) return;
+  composeShow(true);
+  composeBox.focus();
+});
+composeBox.addEventListener('keydown', function(e) {
+  // Return while choosing a Chinese word only confirms the word.
+  if (e.key !== 'Enter' || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
+  composeSend('\r');
+});
+document.getElementById('compose-send').addEventListener('click', function() { composeSend('\r'); });
 
 // Wire the touch key row. `pointerdown` + preventDefault, NOT click: a tap's
 // default action moves focus, which blurs xterm's textarea and closes the
@@ -5782,7 +5789,14 @@ function sendKey(seq) {
     if (!btn) return;
     e.preventDefault();
     e.stopPropagation();
-    sendKey(btn.dataset.seq);
+    var seq = btn.dataset.seq;
+    if (!seq) return;                 // the message box button has its own handler
+    // Return and C-x C-s submit, so they take the message box's text with them.
+    if (composeBox.value.trim() && (seq === '\r' || seq === '\n' || seq === '\x18\x13')) {
+      composeSend(seq === '\n' ? '\r' : seq);
+    } else {
+      sendKey(seq);
+    }
   });
 })();
 

@@ -727,38 +727,30 @@ class TestMissingInputFix(unittest.TestCase):
                          % ord(m.group(1)))
         self.assertEqual(ord(m.group(2)), 0x0020)
 
-class TestVoiceInputFix(unittest.TestCase):
-    """iOS dictation replaces its own text as it listens, with no key events. xterm
-    forwarded every guess in full, so "小" + "小心，不要改" arrived as "小小心，不要改".
+class TestMessageBox(unittest.TestCase):
+    """Phones type and talk into a normal field; the terminal gets finished text.
 
-    Checked in WebKit against the real page: replaced, deleted-and-reinserted and
-    marked text each arrive once; typing, IME, nbsp space and paste are unchanged.
+    iOS voice input rewrites its sentence as it listens and xterm forwarded every
+    guess ("小" + "小心，不要改"). Patching xterm's input did not fix it on the phone.
     """
 
     def setUp(self):
         self.src = (Path(__file__).resolve().parent / "webmux.py").read_text()
-        i = self.src.index("function installVoiceInputFix")
-        self.body = self.src[i:self.src.index("\nfunction ", i + 10)]
 
-    def test_is_gated_on_touch(self):
-        self.assertIn("if (IS_TOUCH) installVoiceInputFix(term)", self.src)
+    def test_return_does_not_send_while_choosing_a_word(self):
+        self.assertIn("e.isComposing || e.keyCode === 229) return;", self.src)
 
-    def test_leaves_the_textarea_and_the_browser_default_alone(self):
-        self.assertNotRegex(self.body, r"ta\.value\s*=[^=]")
-        self.assertNotIn("preventDefault", self.body)
+    def test_text_is_kept_when_not_connected(self):
+        i = self.src.index("function composeSend(key)")
+        body = self.src[i:i + 900]
+        self.assertLess(body.index("readyState !== WebSocket.OPEN) return"), body.index("composeBox.value = ''"))
 
-    def test_only_one_side_sends(self):
-        """Stopped above the textarea so xterm never sees it, and the other fix skips it."""
-        self.assertIn("root.addEventListener", self.body)
-        self.assertIn("stopPropagation", self.body)
-        self.assertIn("if (e.webmuxVoice) return;", self.src)
+    def test_drafts_stay_with_their_session(self):
+        i = self.src.index("composeSwitch(name);\n")
+        self.assertLess(i, self.src.index("activeSession = name;", i))
 
-    def test_paste_is_not_claimed(self):
-        self.assertNotIn("insertFromPaste", self.body)
-
-    def test_key_row_fences_off_earlier_text(self):
-        i = self.src.index("function sendKey(seq)")
-        self.assertIn("voiceFence", self.src[i:i + 200])
+    def test_xterm_input_patch_is_gone(self):
+        self.assertNotIn("installVoiceInputFix", self.src)
 
 
 class TestNoWebmuxOwnedSessionState(unittest.TestCase):
@@ -813,7 +805,7 @@ class TestNoWebmuxOwnedSessionState(unittest.TestCase):
 class TestNoMobileOnlyUI(unittest.TestCase):
     """Mobile must not grow UI that desktop doesn't have.
 
-    The compose bar and the on-screen key row (Esc/Tab/arrows/^C/PgUp...) were
+    The always-visible compose bar and the on-screen key row (Esc/Tab/arrows/...) were
     both removed for this reason: they existed ONLY on phones, so the two
     platforms behaved differently and the phone screen lost space to controls.
     Fix input on the real input path instead of bolting on a phone-only widget.
@@ -822,17 +814,13 @@ class TestNoMobileOnlyUI(unittest.TestCase):
     def setUp(self):
         self.src = (Path(__file__).resolve().parent / "webmux.py").read_text()
 
-    def test_no_compose_bar(self):
-        for token in ("compose-bar", "compose-input", "compose-send",
-                      "toggleCompose", "sendCompose"):
-            self.assertNotIn(token, self.src, f"compose bar came back: {token}")
-
-    def test_no_compose_bar_style_staging_input(self):
-        """The compose bar stays gone. It was a phone-only TEXT FIELD that
-        duplicated the terminal's own input path; the fix belongs on the real
-        input path (installInputFix), not in a parallel widget."""
-        for token in ("compose-bar", "compose-input", "compose-send"):
-            self.assertNotIn(token, self.src, f"compose bar came back: {token}")
+    def test_message_box_takes_no_room_until_opened(self):
+        """An always-visible compose bar was removed for the reasons above. The box is
+        back, since 2026-12-25, for one thing the terminal cannot take: voice input,
+        which rewrites text it already gave. It must stay closed until asked for."""
+        self.assertIn("  .compose { display: none; }", self.src)
+        self.assertIn(".compose.open {", self.src)
+        self.assertIn('<div class="compose" id="compose">', self.src)
 
     def test_key_row_is_the_one_sanctioned_touch_only_control(self):
         """DELIBERATE EXCEPTION to the no-phone-only-UI rule, approved 2026-08-09.

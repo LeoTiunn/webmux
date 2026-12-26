@@ -656,5 +656,39 @@ class TestAutoSync(unittest.TestCase):
         self.assertIn('os.environ.get("WEBMUX_AUTOSYNC", "").lower() in', Path(wm.__file__).read_text())
 
 
+class TestOldPage(unittest.TestCase):
+    """An open page only reconnects after a deploy, so it kept running old code."""
+
+    def ask(self, page, agent):
+        sent = []
+
+        class Socket:
+            async def send_str(self, text):
+                sent.append(text)
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                raise StopAsyncIteration
+
+        request = mock.Mock(query={"page": page} if page else {}, headers={"User-Agent": agent})
+        with mock.patch("builtins.print"):
+            old = asyncio.run(hub._page_is_old(request, Socket()))
+        return old, sent
+
+    def test_current_page_gets_its_session(self):
+        self.assertEqual(self.ask(hub.PAGE_ID, "iPhone"), (False, []))
+
+    def test_older_build_reloads_itself(self):
+        self.assertEqual(self.ask("0123456789", "Macintosh"), (True, ['{"type":"stale"}']))
+
+    def test_iphone_page_without_a_build_gets_a_notice(self):
+        self.assertEqual(self.ask("", "iPhone"), (True, [hub.OLD_PAGE]))
+
+    def test_other_clients_send_no_build_and_still_work(self):
+        self.assertEqual(self.ask("", "okhttp/4.12"), (False, []))
+
+
 if __name__ == "__main__":
     unittest.main()
