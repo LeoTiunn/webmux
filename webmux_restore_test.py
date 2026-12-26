@@ -873,6 +873,8 @@ class TestNoMobileOnlyUI(unittest.TestCase):
             self.assertNotIn("\\x", s, "JS escape in an HTML attribute: %r" % s)
             self.assertNotIn("\\t", s, "JS escape in an HTML attribute: %r" % s)
             self.assertTrue(s.startswith("&#"), "not a character reference: %r" % s)
+        self.assertIn("&#2;&#2;", seqs)      # C-b C-b
+        self.assertIn("&#24;&#19;", seqs)    # C-x C-s
 
     def test_key_row_does_not_steal_focus(self):
         """A tap's default action moves focus, which blurs xterm's textarea and

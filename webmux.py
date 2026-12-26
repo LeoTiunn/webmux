@@ -2957,6 +2957,9 @@ var probe = document.getElementById('probe');
     paint();
   });
 });
+['keydown', 'keyup'].forEach(function(ev) {
+  probe.addEventListener(ev, function(e) { log(ev + ' | key=' + e.key + ' | code=' + e.keyCode); });
+});
 probe.addEventListener('focus', function() { log('focus'); setTimeout(paint, 350); });
 probe.addEventListener('blur', function() { log('blur'); setTimeout(paint, 350); });
 if (window.visualViewport) {
@@ -3772,15 +3775,17 @@ HTML = r"""<!DOCTYPE html>
        exception: a soft keyboard has no Esc/Ctrl/Tab/arrows, so without this the
        phone simply cannot send them — unlike the other phone-vs-desktop
        divergences that were removed, this is a missing capability, not a
-       restyling. Hidden on desktop, where a real keyboard already has the keys. -->
+       restyling. Hidden on desktop, where a real keyboard already has the keys.
+       Two are combos for Claude Code, in place of plain C-b and Tab: C-bb is C-b
+       twice (tmux keeps the first), C-xs is C-x C-s. -->
   <!-- Sequences are HTML character references (&#27; = ESC, &#3; = ^C, ...), NOT
        JS escapes: an HTML attribute is literal text, so data-seq="\x1b" would
        send the four characters backslash-x-1-b instead of one ESC byte. -->
   <div class="key-row" id="key-row">
     <span class="key-btn" data-seq="&#27;">Esc</span>
     <span class="key-btn" data-seq="&#3;">C-c</span>
-    <span class="key-btn" data-seq="&#2;">C-b</span>
-    <span class="key-btn" data-seq="&#9;">Tab</span>
+    <span class="key-btn" data-seq="&#2;&#2;">C-bb</span>
+    <span class="key-btn" data-seq="&#24;&#19;">C-xs</span>
     <span class="key-btn" data-seq="&#27;[Z">&#8679;Tab</span>
     <span class="key-btn" data-seq="&#13;">Ent</span>
     <span class="key-btn" data-seq="&#127;">&#9003;</span>
