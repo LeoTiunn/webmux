@@ -2279,6 +2279,28 @@ class TestArchivedInTheApp(unittest.TestCase):
         self.assertEqual(self.step(), [])
         self.assertEqual(self.step(30), ["s1"])
 
+    def test_the_notice_comes_before_the_connection_drops(self):
+        """Seen for real: written at 08:21:39, `bridgeSessionId` cleared at 08:21:49."""
+        self.session(1)
+        self.step()
+        self.cut(1)
+        self.bridge(1, "session_x")
+        self.assertEqual(self.step() + self.step(), [])
+        self.bridge(1, None)
+        self.assertEqual(self.step(), [])
+        self.assertEqual(self.step(30), ["s1"])
+
+    def test_a_connection_that_outlives_the_notice(self):
+        self.session(1)
+        self.step()
+        self.cut(1)
+        self.bridge(1, "session_x")      # back before we looked
+        self.step()
+        self.step(130)
+        self.bridge(1, None)
+        self.step()
+        self.assertEqual(self.step(60), [])
+
     def test_only_that_reason(self):
         self.session(1)
         self.step()

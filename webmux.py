@@ -2,7 +2,7 @@
 """webmux — Browser-based tmux terminal client.
 Full xterm.js terminal emulator connected to tmux sessions via WebSocket."""
 
-__version__ = "2.10.0"
+__version__ = "2.10.1"
 
 import asyncio
 import base64
@@ -6447,8 +6447,18 @@ def _archive_step(seen, now):
         del seen[pid]
     for pid, s in rows.items():
         reg = _read_json(SESSIONS_DIR / ("%d.json" % pid), {})
-        if reg.get("bridgeSessionId"):
-            seen[pid] = {"notice": _archived_notice(s["cwd"], s["conv_id"])}
+        bridge = reg.get("bridgeSessionId")
+        if bridge:
+            notice, w = _archived_notice(s["cwd"], s["conv_id"]), seen.get(pid)
+            if w is None or "at" in w or w["bridge"] != bridge:
+                seen[pid] = {"notice": notice, "bridge": bridge}
+            elif notice != w["notice"]:
+                # Claude writes the notice about 10 seconds before it drops the connection,
+                # so a new one is only an old one when the connection outlives it.
+                if w.get("fresh", ("", 0))[0] != notice:
+                    w["fresh"] = (notice, now)
+                elif now - w["fresh"][1] > 120:
+                    w["notice"] = notice
         elif pid in seen and "at" not in seen[pid]:
             notice = _archived_notice(s["cwd"], s["conv_id"])
             # A notice that was there while it was connected is an old one.
