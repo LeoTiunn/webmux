@@ -3,7 +3,7 @@
 _Last updated: 2026-12-26 · KGTEH2HXKQ_
 
 ## In progress
-- The `/kt` skill is on the mini and the Air 13. On the Air 15, Claude's auto mode blocked saving it; Leo decides there, in the `dotfiles` session. Don't resend it.
+- The `/kt` skill is on all three Macs (Air 15 since 2026-12-26, Leo agreed there).
 
 ## Watching
 - All 26 sessions of the three Macs are in the Claude app; new ones connect by themselves. Still to see: what the app shows for a session closed in webmux.
