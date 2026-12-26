@@ -2,6 +2,13 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-25 · KGTEH2HXKQ · Phone message box replaces the voice input patch
+- Leo asked for a native solution instead of more patches. ✎ in the key row opens a normal text field; iOS handles voice, correction and Chinese itself, and the finished text goes to the terminal once (4d4954d). The xterm patch (013db5a) is removed: it still repeated on Leo's phone, and whether that was an old page was never settled.
+- An always-visible compose bar was removed before for taking room, so this one is closed until asked for and closes after sending. Return, Ent, ↑ and C-xs send its text. Drafts stay with their session; not connected keeps the text.
+- Talking straight into the terminal still repeats. That is known; use ✎.
+- After a hub deploy, open pages now reload themselves. iPhone pages from before this get a "reload" notice instead of a session. The hub log prints each page's build.
+- Checked: WebKit on the real page (16 checks) and a real Claude in tmux (long text, two lines, slash command, C-b C-b moves a command to the background). Not yet used on a real iPhone.
+
 ## 2026-12-25 · KGTEH2HXKQ · Phone key row: C-bb and C-xs
 - Leo's two most used combos with Claude, C-b C-b (background) and C-x C-s, replace plain C-b and Tab (ba28f85). ⇧Tab stays. On the hub.
 - Checked with a real Claude on tmux: C-x C-s sent the typed text at once and moved the running command to the background; the C-b C-b button sends both bytes, its effect was not seen live because nothing was running by then.
