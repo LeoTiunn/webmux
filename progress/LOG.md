@@ -2,6 +2,12 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-30 · KGTEH2HXKQ · Hub on the home network only
+- Page kept reconnecting: Leo removed the router forward 9487 on 12-29 for safety, but every Mac still dialed the public address (connection refused). The hub itself was fine.
+- Removed `WEBMUX_HUB_PUBLIC`, `WEBMUX_CERT` and `WEBMUX_KEY` from the hub's `.env` (backup `.env.bak-public` beside it). Password and 6-digit codes stay. The hub now uses its own CA.
+- Mini: `hub.json` has the inside address and that CA (backup `hub.json.bak-public`); connected, 11 tmux sessions kept. No code change.
+- Not done: both Airs, VPN range, the address in ClaudeRemote.
+
 ## 2026-12-26 · KGTEH2HXKQ · v2.10.1: archived in the Claude app closes it here
 - Leo wants both sides in sync. Claude Code has no setting for it, so webmux watches for its "ended or archived from another device" line in the transcript and closes the session the usual way (`_archive_loop`). Only when idle, with an empty prompt and no background job; three or more at once are left open, because Claude Code can archive sessions by itself. Off with `WEBMUX_ARCHIVE_CLOSES=off`.
 - 2.10.0 missed it: the line is written about 10 s before `bridgeSessionId` is cleared, and was taken for an old one. Fixed in 2.10.1; then archiving in the app closed a test session on the mini by itself. 203 + 61 tests.
