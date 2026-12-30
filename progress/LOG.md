@@ -2,6 +2,10 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-30 · KGTEH2HXKQ · Hub public again
+- Leo weighed the risk (password, 6-digit code and lockout; what is left is a hole in webmux itself) and chose the public address again. Restored the hub's `.env` and the mini's `hub.json` from the backups; the public certificate verifies.
+- The router forward 9487 was still closed at this point; Leo adds it. Until then no Mac reaches the hub.
+
 ## 2026-12-30 · KGTEH2HXKQ · Hub on the home network only
 - Page kept reconnecting: Leo removed the router forward 9487 on 12-29 for safety, but every Mac still dialed the public address (connection refused). The hub itself was fine.
 - Removed `WEBMUX_HUB_PUBLIC`, `WEBMUX_CERT` and `WEBMUX_KEY` from the hub's `.env` (backup `.env.bak-public` beside it). Password and 6-digit codes stay. The hub now uses its own CA.
