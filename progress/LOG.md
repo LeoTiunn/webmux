@@ -11,7 +11,8 @@ Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with 
 
 ## 2026-12-30 · KGTEH2HXKQ · Hub public again
 - Leo weighed the risk (password, 6-digit code and lockout; what is left is a hole in webmux itself) and chose the public address again. Restored the hub's `.env` and the mini's `hub.json` from the backups; the public certificate verifies.
-- Leo added the router forward again; the login page answers from the public address with a valid certificate. Mini and Air 13 came back by themselves, Air 15 not yet.
+- Leo added the router forward again; the login page answers from the public address with a valid certificate. All three Macs came back by themselves, Air 15 last.
+- The forward (`webmux-hub`, TCP 9487 -> NAS 9487) was added by Claude in the router web page with the login Leo gave; the 8123 and 443 forwards are unchanged. The router login is not in `~/.secrets`.
 
 ## 2026-12-30 · KGTEH2HXKQ · Hub on the home network only
 - Page kept reconnecting: Leo removed the router forward 9487 on 12-29 for safety, but every Mac still dialed the public address (connection refused). The hub itself was fine.

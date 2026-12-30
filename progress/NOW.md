@@ -3,7 +3,7 @@
 _Last updated: 2026-12-30 · KGTEH2HXKQ_
 
 ## In progress
-- The hub is public again (Leo, 2026-12-30); the router forward 9487 is back. Mini and Air 13 are connected, Air 15 not seen yet.
+- The hub is public again (Leo, 2026-12-30); the router forward 9487 is back and all three Macs are connected (mini 11 sessions, Air 15 8, Air 13 6).
 - The `/kt` skill is on all three Macs (Air 15 since 2026-12-26, Leo agreed there).
 
 ## Watching
