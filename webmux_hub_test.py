@@ -4,6 +4,7 @@
 import asyncio
 import base64
 import inspect
+import io
 import json
 import os
 import re
@@ -532,11 +533,12 @@ class TestSendMessage(HubCase):
         did, _ = hub.add_device("Air")
         hub._device(did).state = {"sessions": [{
             "name": "p", "project": "github.com/L/p", "status": "active", "claude_name": "t",
-            "claude_status": "idle", "branch": "main", "conv_id": "secret"}]}
+            "claude_status": "idle", "branch": "main", "conv_id": "secret",
+            "limit_until": 7}]}
         got = json.loads(run(hub.hub_agent_sessions(self.req("GET", "/agent/sessions"))).body)
         self.assertEqual(got["sessions"], [{
             "name": "air/p", "title": "t", "online": False, "claude": True, "status": "idle",
-            "project": "github.com/L/p", "branch": "main"}])
+            "project": "github.com/L/p", "branch": "main", "limit_until": 7}])
 
     def relay(self, body, reply):
         did, _ = hub.add_device("Air")
@@ -598,6 +600,222 @@ class TestSendMessage(HubCase):
     def test_send_is_refused_to_a_remote_page(self):
         self.assertIn("/api/send", wm._LOCAL_ONLY_PATHS)
         self.assertIn("/api/peers", wm._LOCAL_ONLY_PATHS)
+
+    # --- at the usage limit ---
+
+    def limit(self, secs=3600, **kw):
+        self.rows["s"].update(limit_until=int(time.time()) + secs, conv_id="c", **kw)
+        return self.rows["s"]["limit_until"]
+
+    def at(self, when, reply=None):
+        with mock.patch.object(wm.time, "time", return_value=when):
+            return self.step(reply)
+
+    def test_a_message_waits_for_the_limit_and_arrives_once(self):
+        until = self.limit()
+        res = self.send("hello")
+        self.assertEqual((res["state"], res["until"]), ("limit", until + wm.LIMIT_GRACE))
+        for when in (time.time(), until, until + wm.LIMIT_GRACE - 1):
+            self.at(when)
+        self.assertEqual(self.inbox, [])
+        for _ in range(3):
+            self.at(until + wm.LIMIT_GRACE)
+        self.assertEqual(len(self.inbox), 1)
+        self.assertIn("From the Claude session air/x", self.inbox[0])
+        self.assertIn("hello", self.inbox[0])
+        self.assertEqual(wm._mail()["held"], [])
+
+    def test_a_mac_that_slept_through_the_reset_delivers_when_awake(self):
+        until = self.limit()
+        self.send()
+        self.at(until + 5 * 86400)
+        self.assertEqual(len(self.inbox), 1)
+
+    def test_a_held_message_goes_out_early_when_the_user_continues(self):
+        self.limit()
+        self.send()
+        self.rows["s"]["limit_until"] = 0       # it answered: extra usage, another account
+        self.step()
+        self.step()
+        self.assertEqual(len(self.inbox), 1)
+
+    def test_a_cleared_conversation_does_not_lift_the_limit(self):
+        until = self.limit()
+        self.send()
+        self.rows["s"].update(limit_until=0, conv_id="new")
+        self.step()
+        self.assertEqual(self.inbox, [])
+        self.at(until + wm.LIMIT_GRACE)
+        self.assertEqual(len(self.inbox), 1)
+
+    def test_a_second_limit_keeps_it_waiting(self):
+        until = self.limit()
+        self.send()
+        self.rows["s"]["limit_until"] = until + 86400       # now the weekly one
+        self.at(until + wm.LIMIT_GRACE)
+        self.assertEqual(self.inbox, [])
+        self.at(until + 86400 + wm.LIMIT_GRACE)
+        self.assertEqual(len(self.inbox), 1)
+
+    def test_a_crash_while_handing_over_is_reported_not_repeated(self):
+        self.limit()
+        self.send()
+        mail = wm._mail()
+        mail["held"][0]["sending"] = True
+        wm._write_private_json(wm.MAIL_FILE, mail)
+        self.rows["s"]["limit_until"] = 0
+        self.assertIn("restarted", self.step()[0][2])
+        self.assertEqual((self.inbox, wm._mail()["held"]), ([], []))
+
+    def test_a_closed_session_is_reported_after_a_while(self):
+        until = self.limit()
+        self.send()
+        self.rows.clear()
+        self.assertEqual(self.at(until + 120), [], "a reboot restores sessions later")
+        self.assertIn("not delivered", self.at(until + wm.MAIL_KEEP + 1)[0][2])
+        self.assertEqual(wm._mail()["held"], [])
+
+    def test_an_inbox_that_fails_is_tried_again(self):
+        until = self.limit()
+        self.send()
+        with mock.patch.object(wm, "_post_to_inbox", side_effect=ConnectionRefusedError()):
+            self.at(until + 61)
+        self.at(until + 62)
+        self.assertEqual(self.inbox, [])
+        self.at(until + 122)
+        self.assertEqual(len(self.inbox), 1)
+        self.assertEqual(wm._mail()["held"], [])
+
+    def test_a_held_request_still_gets_its_notice(self):
+        until = self.limit()
+        self.send(notify=True)
+        self.at(until + 61)
+        self.rows["s"].update(limit_until=0, claude_status="idle")
+        self.at(until + 90)
+        self.assertIn("finished", self.at(until + 92)[0][2])
+
+    def test_a_limit_hit_by_the_message_is_named_and_reminded_once(self):
+        self.send("work", notify=True)
+        self.step()
+        self.status("idle")
+        until = self.limit()
+        told = self.step()
+        self.assertEqual(len(told), 1)
+        self.assertIn("usage limit", told[0][2])
+        self.assertIn(wm.limit_label(until), told[0][2])
+        self.assertEqual(self.at(until + 30), [], "told twice, or given up")
+        self.assertEqual(len(self.inbox), 1)
+        self.assertEqual(self.at(until + 61), [])
+        self.assertEqual(len(self.inbox), 2)
+        self.assertIn("reminder", self.inbox[1])
+        self.assertNotIn("work", self.inbox[1].replace("webmux", ""))
+        self.rows["s"].update(limit_until=0, claude_status="idle")
+        self.at(until + 70)
+        self.assertIn("finished", self.at(until + 72)[0][2])
+        self.assertEqual(len(self.inbox), 2)
+
+    def test_no_reminder_when_it_continued_by_itself(self):
+        self.send("work", notify=True)
+        self.step()
+        self.status("idle")
+        until = self.limit()
+        self.step()
+        self.rows["s"].update(limit_until=0, claude_status="busy")
+        self.at(until + 61)
+        self.status("idle")
+        self.at(until + 90)
+        self.assertIn("finished", self.at(until + 92)[0][2])
+        self.assertEqual(len(self.inbox), 1)
+
+    def test_commands_show_the_limit(self):
+        until = int(time.time()) + 3600
+        row = {"name": "s", "online": True, "claude": True, "status": "idle", "project": "p",
+               "branch": "", "title": "", "limit_until": until}
+        for change, want in (({}, "limit " + wm.limit_label(until)), ({"limit_until": 1}, "idle"),
+                             ({"status": "busy"}, "busy"), ({"online": False}, "offline"),
+                             ({"limit_until": None}, "idle")):
+            with mock.patch.object(wm, "_ask_webmux", return_value={
+                    "ok": True, "sessions": [dict(row, **change)]}), \
+                    mock.patch("sys.stdout", io.StringIO()) as out:
+                wm.sessions_command([])
+            self.assertIn(want, out.getvalue().splitlines()[1])
+        f = self.dir / "m"
+        f.write_text("x")
+        with mock.patch.object(wm, "_ask_webmux", return_value={
+                "ok": True, "state": "limit", "until": until}), \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            self.assertEqual(wm.send_command(["s", str(f)]), 0)
+        self.assertEqual(out.getvalue(), "waiting for the limit, will be delivered at %s\n"
+                         % wm.limit_label(until))
+
+
+class TestReadLimit(unittest.TestCase):
+    """The record as Claude Code 2.1.356 writes it."""
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.dir = Path(t.name)
+        self.until = int(time.time()) + 3600
+        for p in (mock.patch.object(wm, "find_project_dir", return_value=self.dir),
+                  mock.patch.object(wm, "_signed_in", side_effect=lambda: self.me),
+                  mock.patch.dict(wm._limit_cache, clear=True),
+                  mock.patch.dict(wm._limit_account, clear=True)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.me = "a"
+
+    def hit(self, **kw):
+        return dict({
+            "type": "assistant", "isSidechain": False, "uuid": "u1", "error": "rate_limit",
+            "isApiErrorMessage": True, "apiError": "usage_limit_reached",
+            "quotaLimits": {"status": "rejected", "resetsAt": self.until,
+                            "rateLimitType": "five_hour"},
+            "message": {"model": "<synthetic>", "role": "assistant", "content": [
+                {"type": "text", "text": "You've hit your 5-hour limit"}]}}, **kw)
+
+    def said(self, text="ok"):
+        return {"type": "assistant", "message": {"model": "claude-x", "content": [
+            {"type": "text", "text": text}]}}
+
+    def read(self, *lines):
+        (self.dir / "c.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+        return wm.limit_until("/p", "c")
+
+    def test_the_last_answer_decides(self):
+        user = {"type": "user", "message": {"role": "user", "content": "go on"}}
+        other = self.hit(error="server_error", quotaLimits=None)
+        self.assertEqual(self.read(self.said(), self.hit()), self.until)
+        self.assertEqual(self.read(self.hit(), user, {"type": "mode"}), self.until)
+        self.assertEqual(self.read(self.hit(), other), self.until)
+        self.assertEqual(self.read(self.hit(), user, self.said()), 0)
+        self.assertEqual(self.read(self.said()), 0)
+        self.assertEqual(self.read(self.said(), other), 0)
+
+    def test_talking_about_limits_is_not_one(self):
+        text = json.dumps(self.hit())
+        self.assertEqual(self.read(self.said("You've hit your 5-hour limit " + text)), 0)
+        self.assertEqual(self.read(self.said(), {"type": "user", "message": {
+            "role": "user", "content": text}}), 0)
+
+    def test_without_a_reset_time_there_is_nothing_to_wait_for(self):
+        self.assertEqual(self.read(self.hit(quotaLimits=None)), 0)
+
+    def test_another_account_lifts_it(self):
+        self.assertEqual(self.read(self.hit()), self.until)
+        self.me = "b"
+        self.assertFalse(wm.is_limited({"limit_until": wm.limit_until("/p", "c")}, time.time()))
+
+    def test_a_missing_or_broken_file(self):
+        self.assertEqual(wm.limit_until("/p", "none"), 0)
+        self.assertEqual(wm.limit_until("/p", None), 0)
+        (self.dir / "c.jsonl").write_text('{"assistant"\n[1,"assistant"]\n')
+        self.assertEqual(wm.limit_until("/p", "c"), 0)
+
+    def test_the_date_is_shown_when_it_is_not_today(self):
+        noon = time.mktime((2026, 12, 30, 12, 0, 0, 0, 0, -1))
+        self.assertEqual(wm.limit_label(noon, noon - 60), "12:00")
+        self.assertEqual(wm.limit_label(noon + 86400, noon), "Dec 31 12:00")
 
 
 class TestCloseSession(unittest.TestCase):

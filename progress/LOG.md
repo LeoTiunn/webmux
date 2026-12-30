@@ -2,6 +2,13 @@
 
 Newest first. Format: `## YYYY-MM-DD · <device> · <title>`, then bullets with commit shas.
 
+## 2026-12-30 · KGTEH2HXKQ · webmux 2.11.0: usage limit as a state, messages wait for the reset
+- Asked for by Leo through `mac-mini/dotfiles`: sends to sessions at their limit looked like "not started" or "finished without a reply".
+- Claude Code ends the turn with a transcript record `error: rate_limit` that has `quotaLimits.resetsAt` (epoch, so no time zone). Only that record counts, and only while no real answer follows. Another account in `~/.claude.json` lifts it.
+- A message for a limited session is held in `mail.json` on its Mac and handed over once, 60 s after the reset. If a delivered request (`--notify`) hits the limit, the sender is told the time, and the session gets one reminder after the reset if nobody continued.
+- Tested: 203 + 79 tests, ruff; live with a real Claude and a real limit record with a short reset time written into its transcript: held, arrived once. Not tested: a real limit reaching its reset; the Airs.
+- Not covered: spend limits without a reset time; sessions that share an account but have not hit the limit themselves.
+
 ## 2026-12-30 · KGTEH2HXKQ · Hub public again
 - Leo weighed the risk (password, 6-digit code and lockout; what is left is a hole in webmux itself) and chose the public address again. Restored the hub's `.env` and the mini's `hub.json` from the backups; the public certificate verifies.
 - Leo added the router forward again; the login page answers from the public address with a valid certificate. Mini and Air 13 came back by themselves, Air 15 not yet.

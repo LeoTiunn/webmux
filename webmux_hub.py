@@ -334,6 +334,7 @@ async def hub_agent_sessions(request):
             out.append({"name": d["id"] + "/" + s["name"], "title": s.get("claude_name") or "",
                         "online": d["online"], "claude": s.get("status") == "active",
                         "status": s.get("claude_status") or "", "project": s["project"],
+                        "limit_until": s.get("limit_until") or 0,
                         "branch": s.get("branch") or ""})
     return web.json_response({"ok": True, "sessions": out})
 

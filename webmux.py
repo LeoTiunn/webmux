@@ -2,7 +2,7 @@
 """webmux — Browser-based tmux terminal client.
 Full xterm.js terminal emulator connected to tmux sessions via WebSocket."""
 
-__version__ = "2.10.1"
+__version__ = "2.11.0"
 
 import asyncio
 import base64
@@ -547,6 +547,97 @@ def conv_size(cwd, conv_id):
         return 0
 
 
+# --- Usage limit ---
+#
+# When the account runs out, Claude Code ends the turn with an error record in the
+# transcript that carries the reset time. Only that record counts, never the wording, so
+# a conversation ABOUT limits is not a limited one.
+
+LIMIT_GRACE = 60       # seconds after the reset before anything is sent
+_LIMIT_TAIL = 262144
+_limit_cache = {}      # type: Dict[str, Tuple[int, str, int]]  # file -> size, record, reset
+_limit_account = {}    # type: Dict[str, str]  # limit record -> who was signed in
+_account_cache = (0.0, "")
+
+
+def _read_limit(path, size):
+    # type: (str, int) -> Tuple[str, int]
+    """(record id, reset time) if the last thing Claude said was that it is at its limit."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, size - _LIMIT_TAIL))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return "", 0
+    for line in reversed(lines):
+        if '"assistant"' not in line:
+            continue
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(o, dict) or o.get("type") != "assistant" or o.get("isSidechain"):
+            continue
+        if o.get("isApiErrorMessage") is True and o.get("error") == "rate_limit":
+            q = o.get("quotaLimits")
+            at = q.get("resetsAt") if isinstance(q, dict) and q.get("status") == "rejected" else 0
+            # No reset time (a spend limit): nothing to wait for.
+            return (str(o.get("uuid")), int(at)) if isinstance(at, (int, float)) and at else ("", 0)
+        if (o.get("message") or {}).get("model") != "<synthetic>":
+            return "", 0            # it answered since
+    return "", 0
+
+
+def _signed_in():
+    # type: () -> str
+    """Which account Claude Code on this machine uses; "" if unknown."""
+    global _account_cache
+    path = Path.home() / ".claude.json"
+    try:
+        at = os.path.getmtime(path)
+        if at != _account_cache[0]:
+            a = json.loads(path.read_text()).get("oauthAccount") or {}
+            _account_cache = (at, "%s/%s" % (a.get("accountUuid"), a.get("organizationUuid")))
+    except (OSError, ValueError, AttributeError):
+        pass                        # being rewritten: the last known one
+    return _account_cache[1]
+
+
+def limit_until(cwd, conv_id):
+    # type: (str, Optional[str]) -> int
+    """When the usage limit that stopped this conversation resets. 0: it is not stopped.
+    A time in the past: the limit is over, but nobody has continued yet."""
+    proj = find_project_dir(cwd) if conv_id else None
+    if not proj:
+        return 0
+    path = str(proj / (conv_id + ".jsonl"))
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return 0
+    known = _limit_cache.get(path)
+    if known is None or known[0] != size:
+        known = _limit_cache[path] = (size,) + _read_limit(path, size)
+    _, record, at = known
+    if at > time.time():
+        me = _signed_in()
+        if _limit_account.setdefault(record, me) != me:
+            return 1                # another account since then
+    return at
+
+
+def is_limited(s, now):
+    # type: (Dict, float) -> bool
+    return (s.get("limit_until") or 0) + LIMIT_GRACE > now
+
+
+def limit_label(at, now=None):
+    # type: (float, Optional[float]) -> str
+    """12:30 today, otherwise with the date. In the time zone of whoever reads it."""
+    t, n = time.localtime(at), time.localtime(now)
+    return time.strftime("%H:%M" if t[:3] == n[:3] else "%b %d %H:%M", t)
+
+
 def get_tmux_sessions():
     # type: () -> List[Dict]
     import time as _time
@@ -594,7 +685,8 @@ def get_tmux_sessions():
                          # sidebar previously hard-coded 0 here and the size only
                          # appeared in the resume picker, which reads the
                          # conversation list instead.
-                         "size": conv_size(cwd, conv_id)})
+                         "size": conv_size(cwd, conv_id),
+                         "limit_until": limit_until(cwd, conv_id) if hit else 0})
     # Prune conv-id cache entries whose pid is gone (using the same snapshot).
     # Sweeps also run in worker threads, so copy before iterating.
     for dead in [p for p in list(_CONV_ID_CACHE) if p not in procs]:
@@ -4709,6 +4801,12 @@ function isOffline(name) {
   return !!s && s.online === false;
 }
 function sessionState(s) {
+  if (s.online !== false && s.limit_until * 1000 > Date.now() && s.claude_status !== 'busy') {
+    var at = new Date(s.limit_until * 1000), hm = {hour: '2-digit', minute: '2-digit', hourCycle: 'h23'};
+    return 'limit ' + (at.toDateString() === new Date().toDateString() ? ''
+      : at.toLocaleDateString('en-US', {month: 'short', day: 'numeric'}) + ' ') +
+      at.toLocaleTimeString('en-US', hm);
+  }
   if (!HUB || s.online === false || !s.claude_status) return '';
   return s.claude_status === 'busy' ? 'working' : esc(s.claude_status);
 }
@@ -6570,7 +6668,8 @@ def _address(dev, name):
     return dev + "/" + name if dev else name
 
 
-# Requested notices, kept on disk so a restart does not lose them.
+# Requested notices, and messages held for a session at its usage limit. On disk, so a
+# restart does not lose them.
 MAIL_FILE = CONFIG_DIR / "mail.json"
 MAIL_KEEP = 3600           # seconds a notice is waited for, or waits for its Mac
 _mail_lock = None          # type: Optional[asyncio.Lock]
@@ -6579,7 +6678,7 @@ _mail_lock = None          # type: Optional[asyncio.Lock]
 def _mail():
     # type: () -> Dict
     m = _read_json(MAIL_FILE, {})
-    return {k: m.get(k) or [] for k in ("watch", "out")}
+    return {k: m.get(k) or [] for k in ("watch", "out", "held")}
 
 
 def _mail_locked():
@@ -6630,6 +6729,16 @@ async def deliver_message(name, text, sender, notify=False, notice=False):
     if not inbox:
         return {"ok": False, "error": "that Claude has no inbox: it has not started up yet, "
                 "is too old, or has messages turned off"}
+    if is_limited(s, time.time()):
+        # Kept here, not in its inbox: a Claude at its limit would use up the message.
+        async with _mail_locked():
+            mail = _mail()
+            mail["held"].append({"session": name, "conv": s.get("conv_id"), "text": text,
+                                 "sender": sender, "notify": notify, "notice": notice,
+                                 "until": s["limit_until"], "next": 0, "sending": False})
+            _write_private_json(MAIL_FILE, mail)
+        return {"ok": True, "state": "limit", "started": False,
+                "until": s["limit_until"] + LIMIT_GRACE}
     if notice:
         head = "[webmux] Automatic notice about the session %s. No reply needed." % sender
     elif sender:
@@ -6664,6 +6773,50 @@ async def deliver_message(name, text, sender, notify=False, notice=False):
     return {"ok": True, "state": state, "started": state == "started"}
 
 
+def _due_after_limit(mail, rows, now, tell):
+    # type: (Dict, Dict, float, object) -> List[Dict]
+    """Held messages to hand over now. Each is marked before it goes out, so a crash in
+    between cannot deliver it twice."""
+    due = []
+    for h in list(mail["held"]):
+        s, said = rows.get(h["session"]) or {}, ""
+        back = {"to": h["sender"], "session": h["session"]}
+        if h["sending"]:
+            said = ("webmux restarted while it handed over your message. Check whether it "
+                    "arrived before you send it again.")
+        elif not s.get("claude_pid"):
+            # Perhaps only until its sessions are restored after a reboot.
+            if now > h["until"] + MAIL_KEEP:
+                said = "Claude is no longer running there. Your message was not delivered."
+        elif is_limited(s, now):
+            h["until"] = s["limit_until"]
+        elif h["next"] <= now and (s.get("conv_id") == h["conv"]
+                                   or now >= h["until"] + LIMIT_GRACE):
+            h["sending"] = True
+            due.append(dict(h))
+        if said:
+            mail["held"].remove(h)
+            if h["sender"] and not h["notice"]:
+                tell(back, said)
+    return due
+
+
+async def _hand_over(h):
+    # type: (Dict) -> None
+    res = await deliver_message(h["session"], h["text"], h["sender"], h["notify"], h["notice"])
+    now = time.time()
+    async with _mail_locked():
+        mail = _mail()
+        mail["held"].remove(h)
+        if not res.get("ok"):
+            if now < h["until"] + MAIL_KEEP:
+                mail["held"].append(dict(h, sending=False, next=now + 60))
+            elif h["sender"] and not h["notice"]:
+                mail["out"].append({"to": h["sender"], "session": h["session"], "at": now, "next": 0,
+                                    "text": "Your message was not delivered: %s." % res.get("error")})
+        _write_private_json(MAIL_FILE, mail)
+
+
 async def _mail_step():
     """Send the notices that are due."""
     async with _mail_locked():
@@ -6676,9 +6829,12 @@ async def _mail_step():
                                 "at": time.time(), "next": 0})
         before, now = json.dumps(mail), time.time()
         rows = {s["name"]: s for s in await _in_thread(get_tmux_sessions)}
+        hand_over, remind = _due_after_limit(mail, rows, now, tell), []
         for w in list(mail["watch"]):
             s = rows.get(w["session"]) or {}
             status, said = s.get("claude_status", ""), ""
+            if w.get("limit") and not w["over"] and not is_limited(s, now):
+                w.update(over=True, at=now)     # MAIL_KEEP counts from here
             if not s.get("claude_pid"):
                 said = "Claude is no longer running there."
             elif status == "busy":
@@ -6688,6 +6844,19 @@ async def _mail_step():
                     tell(w, "It stopped to ask the user something, and waits for the answer "
                             "in its own window.")
                 w["busy"] = w["asked"] = True
+            elif is_limited(s, now):
+                if w.get("limit") != s["limit_until"]:
+                    w.update(limit=s["limit_until"], reminded=False, over=False)
+                    tell(w, "It hit its usage limit before it answered. The limit resets at %s; "
+                            "webmux reminds it of your message then. Don't send it again."
+                         % limit_label(s["limit_until"], now))
+                w.update(at=now, idle=0)
+                continue
+            elif w.get("limit") and not w["reminded"] and s.get("limit_until"):
+                # The limit is over and nobody has continued.
+                w.update(reminded=True, busy=False, at=now, idle=0)
+                remind.append(w)
+                continue
             elif w["busy"]:
                 # Twice in a row: between two prompts Claude is idle for a moment.
                 w["idle"] = w.get("idle", 0) + 1
@@ -6703,6 +6872,19 @@ async def _mail_step():
         if json.dumps(mail) != before:
             _write_private_json(MAIL_FILE, mail)
         due = [n for n in mail["out"] if n["next"] <= now]
+    for h in hand_over:                 # outside the lock: deliver_message takes it
+        await _hand_over(h)
+    for w in remind:
+        res = await deliver_message(
+            w["session"], "Automatic reminder from webmux: your usage limit has reset. If you "
+            "have not dealt with this session's last message yet, do it now.", w["to"])
+        if res.get("state") in ("started", "working"):
+            async with _mail_locked():
+                mail = _mail()
+                for x in mail["watch"]:
+                    if (x["session"], x["to"]) == (w["session"], w["to"]):
+                        x["busy"] = True
+                _write_private_json(MAIL_FILE, mail)
     for n in due:                       # outside the lock: these may be delivered here
         res = await _post_message(n["to"], _address("", n["session"]), n["text"], notice=True)
         # That machine may be asleep: try again each minute, up to MAIL_KEEP.
@@ -6793,6 +6975,7 @@ async def api_peers(request):
         res = {"ok": True, "only_here": res.get("error"), "sessions": await _in_thread(lambda: [
             {"name": _address("", s["name"]), "title": s["claude_name"], "online": True,
              "claude": bool(s["claude_pid"]), "status": s["claude_status"],
+             "limit_until": s["limit_until"],
              "project": project_key(s["cwd"], now), "branch": s["branch"]}
             for s in get_tmux_sessions()])}
     return web.json_response(dict(res, device=_agent_status["device"]))
@@ -6972,6 +7155,9 @@ def send_command(args):
     if not res.get("ok"):
         print("not sent: %s" % res.get("error", "unknown error"), file=sys.stderr)
         return 1
+    if res.get("state") == "limit":
+        print("waiting for the limit, will be delivered at %s" % limit_label(res["until"]))
+        return 0
     print({"started": "sent, and Claude started on it",
            "working": "sent; Claude is busy there and reads it as it goes",
            "approval": "sent, but Claude asks the user there before reading it",
@@ -6998,6 +7184,8 @@ def sessions_command(args):
     for s in sorted(res["sessions"], key=lambda s: s["name"]):
         state = "offline" if not s["online"] else (s["status"] or "running") if s["claude"] \
             else "no Claude"
+        if state in _PROMPT_STATES and (s.get("limit_until") or 0) > time.time():
+            state = "limit " + limit_label(s["limit_until"])
         table.append((s["name"] + (" (this one)" if s["name"] == me else ""), state,
                       s["project"] or "", s["branch"] or "", s["title"] or ""))
     widths = [max(len(r[i]) for r in table) for i in range(4)]
@@ -7166,7 +7354,7 @@ def _agent_state():
     for s in sessions_with_git():
         row = {k: s.get(k) for k in ("name", "status", "command", "activity", "branch",
                                      "conv_id", "busy", "claude_status", "claude_name",
-                                     "size", "git")}
+                                     "size", "git", "limit_until")}
         row["project"] = add(s["cwd"])
         sessions.append(row)
     _key_dirs.clear()

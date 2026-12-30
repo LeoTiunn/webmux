@@ -152,6 +152,11 @@ webmux new                                           # every computer and its re
 webmux new webmux --on air13 --name "fix login"      # open a new session there
 ```
 
+A session that stopped at its usage limit shows `limit 12:30` instead of `idle`. A message for it
+waits on that machine and is handed over once, a minute after the reset, or as soon as the session
+answers again. The state comes from the record Claude Code writes, so it costs no tokens; a spend
+limit without a reset time is not shown.
+
 - New sessions are named `<name> @<computer> · <repo>`, so they can be told apart in the Claude
   app too. Claude's `/rename` still changes it.
 - Nothing is typed: the other terminal, and a prompt half written there, stay as they are.

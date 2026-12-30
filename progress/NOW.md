@@ -12,6 +12,7 @@ _Last updated: 2026-12-30 · KGTEH2HXKQ_
 - The hub's certificate ends 2027-02-26. After the router renews it: export it again (web UI, WAN → DDNS), then `nas/deploy.sh <host> cert.pem key.pem`. Without those arguments the script turns the public address off.
 
 ## Done recently
+- 2026-12-30: webmux 2.11.0: usage limit shown, messages wait for the reset. On the mini and the hub; both Airs still need it (Leo to agree). → [LOG.md](LOG.md)
 - 2026-12-30: hub moved to the inside address and back to the public one. → [LOG.md](LOG.md)
 - 2026-12-26: webmux 2.10.1 released: archived in the app = closed here. → [LOG.md](LOG.md)
 - 2026-12-26: webmux 2.9.1 released: session names are `<name> @<computer> · <repo>`. → [LOG.md](LOG.md)
